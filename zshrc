@@ -29,7 +29,7 @@ fi
 alias dev='cd ~/Developer'
 
 cc() {
-  FORCE_HYPERLINK=1 claude --model 'claude-opus-4-7[1m]'
+  FORCE_HYPERLINK=1 claude --model 'claude-opus-5-5[1m]'
 }
 
 # Start kata with every jj-managed repo under ~/Developer/*/* as a
