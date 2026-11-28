@@ -78,7 +78,9 @@ kk() {
   local d name
   setopt local_options nullglob
   for d in "$dev_dir"/*/*/; do
-    [[ -d "${d}.jj" ]] || continue
+    # .jj/repo is a directory only in a repo's main workspace; secondary
+    # workspaces (jj workspace add) hold a pointer file to the same store.
+    [[ -d "${d}.jj/repo" ]] || continue
     name="${${d%/}##*/}"
     # Skip maudebox-created variants
     [[ "$name" == *.* ]] && continue
