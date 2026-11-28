@@ -1,10 +1,32 @@
 # Personal Preferences
 
-## Version Control: Use jj, not git
+## Version Control: Use jj, never git
 
-- Default to `jj` (jujutsu) for all VCS operations in colocated repos — branching, fetching, pushing, rebasing, squashing, editing commits.
-- Using git when jj is available is always wrong.
+**Absolute rule, no exceptions:** in any repo with a `.jj` directory,
+never run a `git` command — not even read-only ones (`git status`,
+`git log`, `git ls-remote`, `git rev-parse`, `git -C ...`). Every
+operation has a jj form; use it.
+
+- This covers commands you run *and* commands you write into scripts,
+  shell functions, aliases, or docs (e.g. a `git pull` in a dotfile is
+  a bug — in a jj repo HEAD is detached, so it always fails).
+- Reflexive git habits to replace:
+  - `git status` / `git diff` / `git log` → `jj st` / `jj diff` / `jj log`
+  - `git fetch` / `git pull` → `jj git fetch` (then `jj new`/`jj rebase`)
+  - `git ls-remote` / `git branch -a` → `jj git fetch` then `jj bookmark list --all`
+  - `git rev-parse HEAD` → `jj log -r @- --no-graph -T commit_id`
+  - `git worktree` → `jj workspace`
+  - `git show <rev>:<path>` → `jj file show -r <rev> <path>`
+- If no jj equivalent seems to exist, stop and ask before using git.
+- If you catch yourself having run git, say so in your reply.
 - Use the `jujutsu` skill when available for detailed guidance on its usage.
+
+### jj workspaces
+
+Name a secondary workspace's directory `<repo>.<name>` next to the
+main checkout (e.g. `jj workspace add --name herdr ../kata.herdr`).
+The dot marks it as a copy, so scripts like `kk` skip it instead of
+registering the same repo twice.
 
 Common operations:
 ```bash
