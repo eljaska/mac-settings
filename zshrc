@@ -94,6 +94,7 @@ kk() {
     "${workspaces[@]}" \
     --data ~/.local/share/kata \
     --author "Ender Jaska <eljaska@gmail.com>" \
+    --mcp-author "ai-agent" \
     --bind 127.0.0.1:7878
 }
 
