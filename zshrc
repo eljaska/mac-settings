@@ -26,7 +26,7 @@ else
   export EDITOR='code --wait'
 fi
 
-alias dev='cd ~/Developer'
+alias d='cd ~/Developer'
 
 cc() {
   FORCE_HYPERLINK=1 claude --model 'claude-opus-5-5[1m]'
