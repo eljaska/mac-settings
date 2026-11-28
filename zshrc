@@ -247,3 +247,6 @@ AS
 }
 
 test -e "${HOME}/.iterm2_shell_integration.zsh" && source "${HOME}/.iterm2_shell_integration.zsh"
+
+# OrbStack CLIs (docker, kubectl, orb)
+export PATH="$HOME/.orbstack/bin:$PATH"
