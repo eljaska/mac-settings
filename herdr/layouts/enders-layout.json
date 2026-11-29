@@ -157,14 +157,31 @@
           "gap": 8
         },
         {
-          "id": "status",
-          "type": "block",
-          "content": {
-            "mod": "workspace-status"
-          },
+          "id": "status-bar",
+          "type": "row",
+          "resizable": false,
           "size": {
             "px": 28
-          }
+          },
+          "children": [
+            {
+              "id": "status",
+              "type": "block",
+              "content": {
+                "mod": "workspace-status"
+              }
+            },
+            {
+              "id": "mod-manager",
+              "type": "block",
+              "size": {
+                "px": 170
+              },
+              "content": {
+                "mod": "enders-mod-manager"
+              }
+            }
+          ]
         }
       ],
       "resizable": false
