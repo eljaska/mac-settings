@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, TextView, InputState, Input } from "gpui-base";
-import { props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay } from "herdr";
+import { props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay, window } from "herdr";
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
 import { readState, updateState } from "./state.js";
 import { reviewRows, threadsByFile, resolution, expandChange, CARD_INDENT, LINE_HEIGHT } from "./rows.js";
@@ -8,6 +8,10 @@ import { buildTree, orderedFiles, treeRows } from "./tree.js";
 import { composerDrawer, threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, labelsByAgent, moveAgent, promptHasText, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
 import { FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, button, chip, toggleSwitch, diffColors } from "./ui.js";
+import {
+  checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, mergeBlocker, mergePullRequest,
+  removeTerminal, startCleanupAgent, syncProblem,
+} from "./github.js";
 
 const MOD = "kata";
 // Roughly one monospace character at the diff's 11px text, for how far the code can scroll sideways.
@@ -25,6 +29,14 @@ const livePanes = () => new Set(panes().map((p) => p.pane));
 const spaceOfTab = (tab) => spaces().find((s) => s.tabs.some((t) => t.id === tab)) ?? null;
 const mono = () => settings().font_family ?? "JetBrains Mono";
 const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+// While a PR's checks run, or GitHub hasn't worked out whether it can merge, look again this often.
+const GITHUB_RECHECK_MS = 30000;
+// A background tidy-up is checked this often, and stopped after this long.
+const CLEANUP_POLL_MS = 4000;
+const CLEANUP_LIMIT_MS = 20 * 60 * 1000;
+// One review's GitHub section: what was found, and any merge or tidy-up in progress.
+const githubState = (target) => ({ for: target, gen: 0, loading: false, repo: null, root: null, prs: null, review: null, error: null,
+  confirm: null, merging: null, note: null, cleanup: null, watching: null });
 
 // What a publish holds, for the note to agents: "2 new comments and 1 reply"; null when it's only resolutions.
 function publishedSummary(drafts) {
@@ -114,6 +126,7 @@ export default class Kata extends View {
     this.flags = new Set(["must-do", "suggestion", "question"]);
     this.diffWidth = 0;
     this.pressX = 0;
+    this.github = githubState(null);
     this.resetReview();
     if (checking()) return;
     // The list tells us which rows it drew, not where it scrolled; check that a few times a second for the current file.
@@ -217,6 +230,10 @@ export default class Kata extends View {
     this.mode = "review";
     this.error = null;
     this.resetReview();
+    if (!sameReview(this.github.for, target)) {
+      this.github.gen += 1;
+      this.github = githubState(target);
+    }
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -226,6 +243,7 @@ export default class Kata extends View {
         this.rename();
         this.fetchDiffs(target, cx);
         this.listen(target, view.manifest.review_id, cx);
+        if (this.githubOutdated()) this.refreshGithub(cx);
         if (!this.repos) this.repos = await kata.repos().catch(() => null);
       } catch (e) {
         if (sameReview(this.current, target)) this.error = e.message;
@@ -434,6 +452,7 @@ export default class Kata extends View {
     this.setView(view);
     this.rename();
     this.fetchDiffs(target, cx);
+    if (this.githubOutdated()) this.refreshGithub(cx);
     cx.notify();
   }
 
@@ -476,6 +495,7 @@ export default class Kata extends View {
       return;
     }
     this.listening += 1;
+    this.github.gen += 1;
   }
 
   // ---- Right-click menu ----------------------------------------------------
@@ -690,6 +710,174 @@ export default class Kata extends View {
       } catch (e) {
         this.notice = e.message;
       }
+      cx.notify();
+    });
+  }
+
+  // ---- GitHub --------------------------------------------------------------
+
+  // What GitHub should have: the latest patchset's tip and commits. The commits are only known while the latest
+  // patchset is shown against the base; otherwise only the tip is checked.
+  reviewForGithub() {
+    const m = this.view.manifest;
+    const latest = m.patchsets.find((p) => p.n === m.current_patchset) ?? m.patchsets[m.patchsets.length - 1];
+    const whole = this.patchset == null && this.compare == null && !this.scope;
+    const commits = whole && this.view.commits?.length ? this.view.commits : [{ commit_id: latest.tip_commit }];
+    return { tip: latest.tip_commit, tipChange: latest.tip_change, commits, stale: Boolean(this.view.is_stale) };
+  }
+
+  // Look GitHub up again only when what the review says has changed, not on every draft edit.
+  githubOutdated() {
+    const before = this.github.review;
+    if (!this.view || !before) return Boolean(this.view);
+    const now = this.reviewForGithub();
+    return now.tip !== before.tip || now.stale !== before.stale || now.commits.length !== before.commits.length;
+  }
+
+  refreshGithub(cx) {
+    if (!this.view || !this.current || checking()) return;
+    const g = this.github;
+    const target = this.current;
+    const gen = ++g.gen;
+    const review = this.reviewForGithub();
+    const manifest = this.view.manifest;
+    g.loading = true;
+    g.review = review;
+    cx.spawn(async (cx) => {
+      const live = () => gen === g.gen && this.github === g;
+      try {
+        this.repos ??= await kata.repos();
+        const repo = this.repos.find((r) => r.name === target.repo);
+        if (!repo) throw new Error(`No kata repo ${target.repo}`);
+        g.root = repoRoot(repo);
+        g.repo ??= await githubRepo(g.root);
+        const prs = await findPullRequests(g.repo, manifest, review.commits, (g.prs ?? []).map((p) => p.number));
+        if (!live()) return;
+        g.prs = prs;
+        g.error = null;
+      } catch (e) {
+        if (!live()) return;
+        g.error = `GitHub: ${e.message}`;
+      }
+      g.loading = false;
+      this.resumeCleanup(cx);
+      cx.notify();
+      const settling = (g.prs ?? []).some((p) => p.state === "OPEN"
+        && (checksState(p) === "pending" || p.mergeable === "UNKNOWN" || p.mergeStateStatus === "UNKNOWN"));
+      if (settling) this.recheckGithub(gen, cx);
+    });
+  }
+
+  // GitHub doesn't tell us when checks finish: look again while they run, only while this review is on screen.
+  recheckGithub(gen, cx) {
+    const g = this.github;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        await new Promise((resolve) => cx.timer.after(GITHUB_RECHECK_MS, () => resolve()));
+        if (gen !== g.gen || this.github !== g) return;
+        if (window()?.visible === false || !this.tab || focused()?.tab !== this.tab) continue;
+        this.refreshGithub(cx);
+        return;
+      }
+    });
+  }
+
+  // Asks once, then merges, then hands the local tidy-up to an agent.
+  mergePr(pr, cx) {
+    const g = this.github;
+    if (g.merging) return;
+    if (g.confirm !== pr.number) {
+      g.confirm = pr.number;
+      cx.notify();
+      return;
+    }
+    g.confirm = null;
+    g.merging = pr.number;
+    g.note = null;
+    const target = this.current;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        // The head checked against the review just now; gh refuses if the branch moved since.
+        await mergePullRequest(g.repo, pr, pr.headRefOid);
+        g.note = `Merged #${pr.number} into ${g.repo.base}`;
+        try {
+          await this.handOffCleanup({ repo: g.repo, pr, root: g.root, tipChange: g.review.tipChange, target }, cx);
+        } catch (e) {
+          g.cleanup = { state: "failed", text: e.message };
+        }
+      } catch (e) {
+        g.note = `Couldn't merge #${pr.number}: ${e.message}`;
+      }
+      g.merging = null;
+      cx.notify();
+      if (this.github === g) this.refreshGithub(cx);
+    });
+  }
+
+  // The review's agent tidies up if it has one (it's in the repo already, so nobody else edits beside it); else a
+  // background agent does, and is removed when it finishes.
+  async handOffCleanup(info, cx) {
+    const g = this.github;
+    const agents = this.agentsOnReview();
+    if (agents.length) {
+      await this.sendToAgents([agents[0]], cleanupTask({ ...info, background: false }), cx);
+      g.cleanup = { state: "told", address: agents[0] };
+      return;
+    }
+    const name = cleanupName(info.target.repo, info.target.review);
+    const existing = await findTerminal(name);
+    if (existing?.state === "live") {
+      g.cleanup = { state: "running", address: existing.address };
+      this.watchCleanup(existing.address, cx);
+      return;
+    }
+    if (existing) await removeTerminal(existing.address);
+    const address = await startCleanupAgent(name, info.root, cleanupTask({ ...info, background: true }));
+    g.cleanup = { state: "running", address };
+    this.watchCleanup(address, cx);
+  }
+
+  // A tidy-up started by another copy, or before a reload, is picked up again.
+  resumeCleanup(cx) {
+    const g = this.github;
+    if (g.watching || g.cleanup || !this.current) return;
+    const name = cleanupName(this.current.repo, this.current.review);
+    cx.spawn(async (cx) => {
+      const terminal = await findTerminal(name);
+      if (!terminal || this.github !== g || g.watching || g.cleanup) return;
+      g.cleanup = { state: "running", address: terminal.address };
+      this.watchCleanup(terminal.address, cx);
+      cx.notify();
+    });
+  }
+
+  watchCleanup(address, cx) {
+    const g = this.github;
+    if (g.watching === address) return;
+    g.watching = address;
+    cx.spawn(async (cx) => {
+      const deadline = Date.now() + CLEANUP_LIMIT_MS;
+      for (;;) {
+        await new Promise((resolve) => cx.timer.after(CLEANUP_POLL_MS, () => resolve()));
+        let outcome = null;
+        try {
+          outcome = await cleanupOutcome(address);
+        } catch (e) {
+          g.cleanup = { state: "failed", text: e.message };
+          break;
+        }
+        if (outcome) {
+          g.cleanup = { state: outcome.done ? "done" : "blocked", text: outcome.text };
+          break;
+        }
+        if (Date.now() > deadline) {
+          g.cleanup = { state: "blocked", text: `still running after ${CLEANUP_LIMIT_MS / 60000} minutes, so it was stopped` };
+          break;
+        }
+      }
+      await removeTerminal(address);
+      g.watching = null;
       cx.notify();
     });
   }
@@ -1044,8 +1232,12 @@ export default class Kata extends View {
   // Publishing types a short note into each agent on this review, so it picks the new comments up without being asked.
   // An agent whose prompt has the person's text in it is told once that prompt is empty, checked every few seconds.
   async tellAgentsAbout(target, what, addresses, cx) {
-    if (!addresses.length) return;
     const text = `[kata] I published ${what} on ${target.repo}#${target.review}. Read them with the kata MCP (get_review, repo "${target.repo}", review ${target.review}) and address them.`;
+    await this.sendToAgents(addresses, text, cx);
+  }
+
+  async sendToAgents(addresses, text, cx) {
+    if (!addresses.length) return;
     const failed = [];
     let told = 0;
     const send = async (address) => {
@@ -1426,6 +1618,7 @@ export default class Kata extends View {
     });
     return v_flex().w(SIDEBAR_WIDTH).flex_none().h_full().border_r(1).border_color(t.border).text_size(12)
       .child(this.renderAgents(t))
+      .child(this.renderGithub(t))
       .child(this.renderCommits(t))
       .child(header)
       .child(div().flex_1().min_h(0).relative()
@@ -1480,6 +1673,69 @@ export default class Kata extends View {
         .child(button("agent-new", "+ Agent", (cx) => this.newAgent(cx), t)))
       .child(v_flex().id("kata-agents").max_h(166).overflow_y_scroll().py(2)
         .children(rows.length ? rows : [div().px(10).py(6).text_size(11).text_color(t.dim).child("No agents in this space")]));
+  }
+
+  renderGithub(t) {
+    if (!this.current || !this.view) return div();
+    const g = this.github;
+    const prs = g.prs ?? [];
+    const sync = g.repo && g.review && g.prs ? syncProblem(prs, g.review) : null;
+    const line = (text, color) => div().px(10).py(3).text_size(11).text_color(color ?? t.dim).child(text);
+    const rows = [];
+    if (g.error) rows.push(line(g.error, t.ansi1));
+    else if (!g.prs) rows.push(line("Looking for pull requests…"));
+    else if (!prs.length) rows.push(line("No pull request has this review's commits"));
+    if (sync) rows.push(line(sync, t.blocked));
+    for (const pr of prs) rows.push(this.renderPr(pr, prs, sync, t));
+    if (g.cleanup) rows.push(this.renderCleanup(g.cleanup, t));
+    if (g.note) rows.push(line(g.note));
+    return v_flex().flex_none().border_b(1).border_color(t.border)
+      .child(h_flex().h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_none().font_semibold().child(g.prs ? `GitHub (${prs.length})` : "GitHub"))
+        .when(Boolean(g.repo), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(g.repo.slug)))
+        .child(div().flex_1())
+        .child(button("gh-refresh", g.loading ? "…" : "↻", (cx) => this.refreshGithub(cx), t)))
+      .child(v_flex().py(2).children(rows));
+  }
+
+  renderPr(pr, prs, sync, t) {
+    const g = this.github;
+    const open = pr.state === "OPEN";
+    const blocker = mergeBlocker(pr, prs, g.repo, sync);
+    const [checkText, checkColor] = {
+      passing: ["checks ✓", t.ansi2], pending: ["checks …", t.blocked], failing: ["checks ✗", t.ansi1], none: ["no checks", null],
+    }[checksState(pr)];
+    const state = pr.state === "MERGED" ? chip("Merged", t.ansi5, t) : pr.state === "CLOSED" ? chip("Closed", t.ansi1, t)
+      : pr.isDraft ? chip("Draft", null, t) : null;
+    const merging = g.merging === pr.number;
+    const mergeLabel = merging ? "Merging…" : g.confirm === pr.number ? `${g.repo.method} merge?` : "Merge";
+    return v_flex().id(`pr-${pr.number}`).flex_none().px(10).py(4).gap(3)
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_none().text_color(t.accent).child(`#${pr.number}`))
+        .child(div().flex_1().min_w(0).truncate().child(pr.title))
+        .when(Boolean(state), (e) => e.child(state)))
+      .child(h_flex().gap(6).items_center()
+        .when(open, (e) => e.child(chip(checkText, checkColor, t)))
+        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(`${pr.headRefName} → ${pr.baseRefName}`))
+        .child(button(`pr-web-${pr.number}`, "↗", () => {
+          exec("open", [pr.url]).catch(() => null);
+        }, t))
+        .when(open && !blocker, (e) => e.child(button(`pr-merge-${pr.number}`, mergeLabel, (cx) => this.mergePr(pr, cx), t, true))))
+      .when(open && Boolean(blocker) && blocker !== sync, (e) => e.child(div().text_size(10).text_color(t.dim).child(blocker)));
+  }
+
+  renderCleanup(c, t) {
+    const text = {
+      told: `Asked ${c.address} to tidy up the local repo`,
+      running: `Tidying up the local repo in the background (${c.address})…`,
+      done: `Tidied up: ${c.text}`,
+      blocked: `Tidy-up needs you: ${c.text}`,
+      failed: `Tidy-up failed: ${c.text}`,
+    }[c.state];
+    const color = c.state === "blocked" || c.state === "failed" ? t.ansi1 : c.state === "done" ? t.ansi2 : t.dim;
+    return h_flex().px(10).py(3).gap(6).items_center()
+      .child(div().flex_1().min_w(0).text_size(11).text_color(color).child(text))
+      .when(c.state === "running", (e) => e.child(button("cleanup-peek", "Peek", () => run("terminal.peek", { terminal: c.address }), t)));
   }
 
   renderCommits(t) {
