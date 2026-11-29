@@ -20,7 +20,11 @@ const MENU = "kata.menu";
 const MENU_CLOSED = "kata.menu-closed";
 // A click outside a popup closes it and still reaches the list; one landing this soon after is that click.
 const MENU_CLICK_GRACE_MS = 700;
+// The sidebar's width: dragged by the divider beside it, the same in every review pane, kept in shared state.
 const SIDEBAR_WIDTH = 280;
+const SIDEBAR_MIN = 220;
+const SIDEBAR_SHARED = "kata.sidebar-width";
+const DIVIDER_WIDTH = 5;
 const DIFF_FETCHES = 6;
 const reviewLabel = (repo, number) => `${repo}#${number}`;
 const newKey = () => `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -125,6 +129,7 @@ export default class Kata extends View {
     this.statuses = new Set(["draft", "open", "resolved"]);
     this.flags = new Set(["must-do", "suggestion", "question"]);
     this.diffWidth = 0;
+    this.sidebarDrag = null;
     this.pressX = 0;
     this.github = githubState(null);
     this.resetReview();
@@ -978,7 +983,7 @@ export default class Kata extends View {
     this.matches = [];
     this.matchAt = -1;
     if (query) {
-      const everything = reviewRows(this.files, this.activeChanges(), this.threads, this.width - SIDEBAR_WIDTH, {
+      const everything = reviewRows(this.files, this.activeChanges(), this.threads, this.diffLayoutWidth(), {
         selection: null, thread: null, collapsed: new Set(), unified: this.unified, openTops: new Set(this.files.map((f) => f.path)),
         mode: this.viewMode, shows: (thread) => this.shows(thread),
       });
@@ -1381,7 +1386,7 @@ export default class Kata extends View {
   // ---- Rendering -----------------------------------------------------------
 
   currentRows() {
-    const width = this.width - SIDEBAR_WIDTH;
+    const width = this.diffLayoutWidth();
     const memo = `${this.uiVersion}|${Math.round(width / 40)}`;
     if (this.rowsFor !== memo && this.view) {
       this.rowsFor = memo;
@@ -1533,7 +1538,7 @@ export default class Kata extends View {
     const summary = this.renderSummary(m, t);
     const content = view.diff_unavailable
       ? this.message("This review's commits are no longer in the repo, so there's no diff to show.", t)
-      : h_flex().flex_1().min_h(0).child(this.renderSidebar(t)).child(this.renderDiff(t));
+      : h_flex().flex_1().min_h(0).child(this.renderSidebar(t)).child(this.renderSidebarDivider(t)).child(this.renderDiff(t));
     return v_flex().flex_1().min_h(0).child(header).when(this.choosingPatchset, (e) => e.child(this.renderVersions(t))).child(summary).child(content);
   }
 
@@ -1576,6 +1581,73 @@ export default class Kata extends View {
           .child(m.summary ? TextView.markdown("kata-summary-text", m.summary) : div().text_color(t.dim).child("No description")))));
   }
 
+  // ---- Sidebar width ---------------------------------------------------------
+
+  // At least SIDEBAR_MIN, at most half the pane (never below the minimum, however narrow the pane).
+  clampSidebar(width) {
+    const most = Math.max(SIDEBAR_MIN, Math.floor(this.width / 2));
+    return Math.min(most, Math.max(SIDEBAR_MIN, Math.round(width)));
+  }
+
+  sidebarWidth() {
+    if (this.sidebarDrag) return this.sidebarDrag.width;
+    const saved = Number(shared(SIDEBAR_SHARED));
+    return this.clampSidebar(Number.isFinite(saved) && saved > 0 ? saved : SIDEBAR_WIDTH);
+  }
+
+  // What the diff's rows are laid out for. While dragging they keep the width they had, and are laid out again on
+  // release: doing it on every move would stutter on long reviews.
+  diffLayoutWidth() {
+    const sidebar = this.sidebarDrag ? this.sidebarDrag.from : this.sidebarWidth();
+    return this.width - sidebar - DIVIDER_WIDTH;
+  }
+
+  // Saved once, on release: every shared write redraws every mod.
+  endSidebarDrag(cx) {
+    const drag = this.sidebarDrag;
+    if (!drag) return;
+    this.sidebarDrag = null;
+    if (drag.width !== drag.from) setShared(SIDEBAR_SHARED, drag.width);
+    this.rowsFor = null;
+    cx.notify();
+  }
+
+  // Drag to resize the sidebar; double-click to put it back to its default width.
+  renderSidebarDivider(t) {
+    const dragging = Boolean(this.sidebarDrag);
+    return div().id("kata-sidebar-divider").w(DIVIDER_WIDTH).flex_none().h_full().flex().justify_center().cursor_col_resize()
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count >= 2) {
+          this.sidebarDrag = null;
+          setShared(SIDEBAR_SHARED, null);
+          this.rowsFor = null;
+          cx.notify();
+          return;
+        }
+        const width = this.sidebarWidth();
+        this.sidebarDrag = { x: e.position.x, from: width, width };
+        cx.notify();
+      })
+      .on_window_mouse_move((e, cx) => {
+        const drag = this.sidebarDrag;
+        if (!drag) return;
+        // A release outside the window never arrives: the next move without the button ends the drag.
+        if (e.pressed_button !== "left") {
+          this.endSidebarDrag(cx);
+          return;
+        }
+        const zoom = Number(settings().zoom) || 1;
+        const width = this.clampSidebar(drag.from + (e.position.x - drag.x) / zoom);
+        if (width === drag.width) return;
+        drag.width = width;
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => this.endSidebarDrag(cx))
+      .child(div().w(dragging ? 2 : 1).h_full().bg(dragging ? t.accent : t.border));
+  }
+
   renderSidebar(t) {
     const files = this.files;
     const at = files.findIndex((f) => f.path === this.currentFile);
@@ -1616,7 +1688,7 @@ export default class Kata extends View {
         .child(div().text_size(11).text_color(t.ansi2).child(`+${f.added}`))
         .child(div().text_size(11).text_color(t.ansi1).child(`−${f.removed}`));
     });
-    return v_flex().w(SIDEBAR_WIDTH).flex_none().h_full().border_r(1).border_color(t.border).text_size(12)
+    return v_flex().w(this.sidebarWidth()).flex_none().h_full().text_size(12)
       .child(this.renderAgents(t))
       .child(this.renderGithub(t))
       .child(this.renderCommits(t))
