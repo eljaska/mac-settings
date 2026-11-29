@@ -35,7 +35,8 @@ snapshot() {
 
 # One "last snapshot" file per mod, so a save reloads only that mod.
 state="$(mktemp -d)"
-trap 'rm -rf "$state"' EXIT INT TERM
+trap 'rm -rf "$state"' EXIT
+trap 'exit 130' INT TERM
 for mod in "$@"; do snapshot "$mod" > "$state/$mod"; done
 
 while sleep 1; do
