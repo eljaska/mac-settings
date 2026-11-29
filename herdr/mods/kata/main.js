@@ -1299,6 +1299,42 @@ export default class Kata extends View {
     this.openPicker("empty", cx);
   }
 
+  // Archive and Delete in the review header. The server allows them to the review's creator and to admins
+  // (kata serve --admin-email); a refusal shows in the header like any other failed change.
+  toggleArchive(cx) {
+    const archived = Boolean(this.view?.manifest.archived_at);
+    this.mutate(cx, async (target) => {
+      if (archived) await kata.unarchiveReview(target.repo, target.review);
+      else await kata.archiveReview(target.repo, target.review);
+    });
+  }
+
+  // Asks once ("Delete for everyone?"); once deleted, the pane goes back to its empty state.
+  deleteReview(cx) {
+    if (!this.current || this.busy) return;
+    if (!this.confirmDelete) {
+      this.confirmDelete = true;
+      cx.notify();
+      return;
+    }
+    this.confirmDelete = false;
+    this.busy = true;
+    this.notice = null;
+    const target = this.current;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await kata.deleteReview(target.repo, target.review);
+        this.busy = false;
+        if (sameReview(this.current, target)) this.closeReview(cx);
+      } catch (e) {
+        this.busy = false;
+        this.notice = e.message;
+      }
+      cx.notify();
+    });
+  }
+
   openPicker(purpose, cx) {
     this.mode = "picker";
     this.picking = purpose;
