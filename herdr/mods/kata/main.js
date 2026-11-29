@@ -677,6 +677,7 @@ export default class Kata extends View {
     cx.spawn(async (cx) => {
       try {
         await setLabel(agent.address, mine);
+        await this.sendToAgents([agent.address], this.reviewNote(mine, null, "adopted"), cx);
       } catch (e) {
         this.notice = e.message;
       }
@@ -685,15 +686,37 @@ export default class Kata extends View {
     });
   }
 
+  // The person's Assign here, Move here and Unassign. The agent is told, since otherwise it only finds out the next
+  // time it runs kata-here. An agent that assigns itself (kata-here assign) isn't told: it already knows.
   assign(agent, value, cx) {
+    const before = labelsByAgent().get(agent.address) ?? null;
     cx.spawn(async (cx) => {
       try {
         await setLabel(agent.address, value);
+        if (value !== before) await this.sendToAgents([agent.address], this.reviewNote(value, before, "assigned"), cx);
       } catch (e) {
         this.notice = e.message;
       }
       cx.notify();
     });
+  }
+
+  // What an agent is told when its primary review changes. Informational: it carries on with what it was doing.
+  reviewNote(label, before, how) {
+    const named = (key) => {
+      const check = checkLabel(key, null, null);
+      if (check.kind !== "ok") return null;
+      const title = sameReview(this.current, check) ? this.view?.manifest.name : null;
+      return `${check.repo}#${check.review}${title ? ` (${title})` : ""}`;
+    };
+    const after = named(label);
+    const was = named(before);
+    const context = "Nothing to do unless asked; kata-here and the kata MCP's get_review give you its context.";
+    if (!after) {
+      return `[kata] The person unassigned you from ${was ?? "your kata review"}. You stay where you are. Nothing to do unless asked.`;
+    }
+    if (how === "adopted") return `[kata] You were started beside kata review ${after} in its tab, so it's now your primary review. ${context}`;
+    return `[kata] The person made kata review ${after} your primary review${was ? ` (it was ${was})` : ""}, so you're moving to its tab. ${context}`;
   }
 
   // Beside the review, in the review's repo: a mod pane has no folder, so a plain split would start in ~.
