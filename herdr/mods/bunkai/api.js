@@ -1,16 +1,6 @@
-import { appHome, readTextFile } from "herdr";
+import { serverUrl } from "./config.js";
 
-const DEFAULT_URL = "http://127.0.0.1:7878";
-
-// The server's address: data/bunkai/config.json's "url" in the Herdr home, else kata serve's default.
-let configured = null;
-function base() {
-  configured ??= readTextFile(`${appHome()}/data/bunkai/config.json`)
-    .then((text) => (text ? JSON.parse(text).url : null) || DEFAULT_URL)
-    .then((url) => url.replace(/\/+$/, ""))
-    .catch(() => DEFAULT_URL);
-  return configured;
-}
+const base = serverUrl;
 const enc = encodeURIComponent;
 const repoBase = (repo) => `/api/repos/${enc(repo)}`;
 
@@ -110,6 +100,20 @@ while IFS= read -r line <&3; do case "$line" in data:*) echo "\${line#data: }"; 
   } catch {
     return null;
   }
+}
+
+// How many repos the server at url fronts; throws with what went wrong.
+export async function checkServer(url) {
+  let response;
+  try {
+    response = await fetch(`${url}/api/repos`);
+  } catch {
+    throw new KataError(0, `Can't reach kata at ${url}`);
+  }
+  if (!response.ok) throw new KataError(response.status, `${url} answered HTTP ${response.status}`);
+  const repos = await response.json().catch(() => null);
+  if (!Array.isArray(repos)) throw new KataError(0, `${url} doesn't look like kata serve`);
+  return repos.length;
 }
 
 export function repoRoot(repo) {
