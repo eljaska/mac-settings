@@ -714,6 +714,28 @@ export default class Bunkai extends View {
     });
   }
 
+  // An empty pane takes the review an agent in its tab assigns itself to (bunkai assign). Only labels that change
+  // while the pane is empty count, so closing a review doesn't bring the agent's review straight back.
+  maybeTakeAssigned(cx) {
+    if (this.current) {
+      this.emptyLabels = null;
+      return;
+    }
+    if (checking() || this.mode !== "picker" || !this.pane || !this.tab || !this.space) return;
+    const labels = labelsByAgent();
+    const now = new Map(agentsInSpace(this.space).filter((a) => a.tab === this.tab).map((a) => [a.address, labels.get(a.address) ?? null]));
+    const before = this.emptyLabels;
+    this.emptyLabels = now;
+    if (!before) return;
+    for (const [address, label] of now) {
+      if (label === before.get(address)) continue;
+      const check = checkLabel(label, null, null);
+      if (check.kind !== "ok" || this.openHere.has(reviewLabel(check.repo, check.review))) continue;
+      this.afterRender(cx, (cx) => this.choose(check.repo, check.review, cx));
+      return;
+    }
+  }
+
   async openReviewsInSpace() {
     const { state } = await readState();
     const live = livePanes();
@@ -1550,6 +1572,7 @@ export default class Bunkai extends View {
     this.takeMenuPick(cx);
     if (!checking() && !this.pane && !this.identifying && this.identifyAttempts < 5) this.identify(cx);
     this.maybeReconcile(cx);
+    this.maybeTakeAssigned(cx);
     const t = theme();
     let body;
     if (this.mode === "loading") body = this.message("Loading…", t);

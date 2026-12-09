@@ -3,8 +3,9 @@
 
   bunkai                      this agent's space, primary review and the reviews open in its space
   bunkai open <repo>/<n>      open that review's tab in this space, without moving the person's view
-  bunkai assign <repo>/<n>    open it if needed, make it this agent's primary review and move this agent into
-                              its tab; the person's view follows only if they were looking at this agent's tab
+  bunkai assign <repo>/<n>    make it this agent's primary review: an empty review pane in this agent's tab takes
+                              it, else this agent moves into its tab (opened if needed); the person's view follows
+                              only if they were looking at this agent's tab
   bunkai unassign             mark this agent as working on no review
 
 Prints JSON. The agent is $HC_TERMINAL_ID; Herdr sets it in every terminal it starts.
@@ -112,6 +113,27 @@ def open_review(space, review):
     return made["tab"]
 
 
+# A review pane in this tab with no review open, as its pane id.
+def empty_pane(space, tab):
+    if tab not in live_tabs(space):
+        return None
+    for pane, record in read_state()["panes"].items():
+        if record.get("space") == space and record.get("tab") == tab and not record.get("review"):
+            return pane
+    return None
+
+
+# An empty pane takes the review its agent is labelled with; wait for it to record that.
+def wait_for_pane(pane, review, seconds=3):
+    repo, number = parse(review)
+    for _ in range(seconds * 10):
+        record = read_state()["panes"].get(pane) or {}
+        if record.get("review") == {"repo": repo, "review": number}:
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def tab_of(terminal, space):
     for s in run_json("herdr-app", "ls")["spaces"]:
         if s["id"] != space:
@@ -156,9 +178,16 @@ def main(argv):
         open_review(space, argv[1])
         print(json.dumps(summary(terminal, space, primary), indent=2))
     elif command == "assign" and len(argv) == 2:
-        tab = open_review(space, argv[1])
-        run("hc", "label", terminal, f"{LABEL}={argv[1]}")
-        move_into(terminal, space, tab)
+        review = argv[1]
+        parse(review)
+        here = tab_of(terminal, space)
+        pane = empty_pane(space, here) if here and review not in open_reviews(space) else None
+        if pane:
+            run("hc", "label", terminal, f"{LABEL}={review}")
+        if not pane or not wait_for_pane(pane, review):
+            tab = open_review(space, review)
+            run("hc", "label", terminal, f"{LABEL}={review}")
+            move_into(terminal, space, tab)
         print(json.dumps(summary(terminal, space, argv[1]), indent=2))
     elif command == "unassign" and len(argv) == 1:
         run("hc", "label", terminal, f"{LABEL}={UNASSIGNED}")
