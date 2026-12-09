@@ -1,58 +1,58 @@
-// Ender's mod manager: sits in enders-layout's status bar and shapes new tabs.
-//
-// - "New review tab" (palette): a bunkai review pane with a terminal to its right.
-// - Auto mode (the status bar toggle): a plain shell tab the person opens and
-//   looks at gets a bunkai pane on its left.
+// bunkai's status bar view, for a layout block with props { "bar": true }:
+// - "+ review": a review tab with a terminal to its right, opened in the focused terminal's folder.
+// - Auto mode: a plain shell tab the person opens and looks at gets a review pane on its left.
+// - "refresh": every review pane starts over with fresh state and the mod's current code.
 //
 // It never polls: Herdr re-renders it whenever tabs, panes or focus change,
 // and each render compares what it sees with the tabs it already knows.
-import { View, div } from "gpui-kit";
+import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, focused, theme, run, checking, nextCommand } from "herdr";
+import { spaces, panes, focused, theme, run, checking, setShared } from "herdr";
 
-const BUNKAI = "bunkai";
+export const MOD = "bunkai";
+// Read by every review pane; a new value makes each one restart.
+export const RESTART = "bunkai.restart";
 const AUTO_KEY = "auto";
 // How long a just-made tab may take to show its pane before it's left alone.
 const SETTLE_MS = 5000;
-const newKey = () => `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+export const newKey = () => `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+// Whole seconds, so several copies handling the same palette command agree on one restart.
+export function refreshPanes() {
+  setShared(RESTART, `${Math.floor(Date.now() / 1000)}`);
+}
+
+export function newReviewTab(folder) {
+  const here = focused();
+  const space = spaces().find((s) => s.id === here?.space) ?? spaces().find((s) => s.active);
+  if (space?.machine) return;
+  const where = folder ?? here?.cwd ?? (space?.folder || null);
+  run("tab.new", { space: space?.id, mod: MOD, props: { key: newKey(), terminal: true, ...(where ? { folder: where } : {}) }, focus: true });
+}
 
 // Tabs in spaces on this computer; kata only knows local repos.
 const localTabs = () => spaces().filter((s) => !s.machine).flatMap((s) => s.tabs.map((t) => ({ ...t, space: s.id })));
 const panesOf = (tab) => panes().filter((p) => p.tab === tab);
 
-export default class EndersModManager extends View {
-  init(_props, cx) {
+export class StatusBar {
+  constructor() {
     this.auto = localStorage.getItem(AUTO_KEY) === "1";
     // Tabs already decided on; those open at start are never touched.
     this.seen = new Set(localTabs().map((t) => t.id));
     // Tabs that just appeared, waiting for their first pane: id -> first seen (ms).
     this.fresh = new Map();
-    // Tabs being made into review tabs, by step.
+    // Shell tabs getting a review pane, waiting for it to appear so it can move left.
     this.jobs = new Map();
-    // A "New review tab" waiting for its bunkai tab to appear.
-    this.pending = null;
-    if (checking()) return;
-    cx.spawn(async (cx) => {
-      for (;;) {
-        const command = await nextCommand();
-        if (command === "review-tab") this.newReviewTab();
-        else if (command === "toggle-auto") this.setAuto(!this.auto);
-        cx.notify();
-      }
-    });
+  }
+
+  command(name) {
+    if (name === "toggle-auto") this.setAuto(!this.auto);
   }
 
   setAuto(on) {
     this.auto = on;
     localStorage.setItem(AUTO_KEY, on ? "1" : "0");
-  }
-
-  newReviewTab() {
-    const here = focused();
-    const space = spaces().find((s) => s.id === here?.space) ?? spaces().find((s) => s.active);
-    if (space?.machine) return;
-    this.pending = { folder: here?.cwd ?? (space?.folder || null), at: Date.now() };
-    run("tab.new", { space: space?.id, mod: BUNKAI, props: { key: newKey() }, focus: true });
   }
 
   // Decide what to do with each tab Herdr reports, at most once per tab.
@@ -63,7 +63,6 @@ export default class EndersModManager extends View {
     for (const t of tabs) {
       if (!this.seen.has(t.id) && !this.fresh.has(t.id)) this.fresh.set(t.id, now);
     }
-    if (this.pending && now - this.pending.at > SETTLE_MS) this.pending = null;
 
     for (const [id, since] of this.fresh) {
       const tab = tabs.find((t) => t.id === id);
@@ -75,29 +74,21 @@ export default class EndersModManager extends View {
       this.fresh.delete(id);
       this.seen.add(id);
       const only = list.length === 1 ? list[0] : null;
-      if (this.pending && only?.mod === BUNKAI) {
-        const { folder } = this.pending;
-        this.pending = null;
-        this.act(cx, () => {
-          run("pane.focus", { pane: only.pane });
-          run("terminal.open", { place: "right", ...(folder ? { folder } : {}) });
-        });
-      } else if (this.auto && this.isPlainShellTab(tab, only)) {
+      if (this.auto && this.isPlainShellTab(tab, only)) {
         this.jobs.set(id, { shell: only.pane });
-        this.act(cx, () => run("pane.split", { pane: only.pane, direction: "right", mod: BUNKAI, props: { key: newKey() } }));
+        this.act(cx, () => run("pane.split", { pane: only.pane, direction: "right", mod: MOD, props: { key: newKey() } }));
       }
     }
 
-    // Once the bunkai pane shows up beside the shell, put it on the left.
     for (const [id, job] of this.jobs) {
       if (!live.has(id)) {
         this.jobs.delete(id);
         continue;
       }
-      const bunkai = panesOf(id).find((p) => p.mod === BUNKAI);
-      if (!bunkai) continue;
+      const review = panesOf(id).find((p) => p.mod === MOD);
+      if (!review) continue;
       this.jobs.delete(id);
-      this.act(cx, () => run("pane.swap", { pane: bunkai.pane, target: job.shell }));
+      this.act(cx, () => run("pane.swap", { pane: review.pane, target: job.shell }));
     }
   }
 
@@ -117,6 +108,8 @@ export default class EndersModManager extends View {
   render(cx) {
     if (!checking()) this.reconcile(cx);
     const t = theme();
+    const link = (id, label, onClick) =>
+      div().id(id).text_color(t.dim).hover((s) => s.text_color(t.foreground)).on_click(onClick).child(label);
     return h_flex()
       .size_full()
       .px(12)
@@ -128,14 +121,8 @@ export default class EndersModManager extends View {
       .border_color(t.border)
       .text_size(11.8)
       .text_color(t.muted)
-      .child(
-        div()
-          .id("review-tab")
-          .text_color(t.dim)
-          .hover((s) => s.text_color(t.foreground))
-          .on_click(() => this.newReviewTab())
-          .child("+ review"),
-      )
+      .child(link("refresh", "refresh", () => refreshPanes()))
+      .child(link("review-tab", "+ review", () => newReviewTab()))
       .child(
         h_flex()
           .id("auto")

@@ -13,4 +13,6 @@ link them and reload a mod in Herdr whenever one of its files is saved.
   (shared upstream as [martint/kata#13](https://github.com/martint/kata/pull/13)),
   but this copy is now the one that's used and changed; port fixes back to
   that PR by hand if they're useful to others. It needs `kata serve` running
-  and Python 3 for its `bin/bunkai` helper.
+  and Python 3 for its `bin/bunkai` helper. A block with
+  `{ "mod": "bunkai", "props": { "bar": true } }` adds its status bar
+  (new review tab, refresh panes, auto review tabs), as `enders-layout` does.

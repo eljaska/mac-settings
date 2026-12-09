@@ -172,13 +172,16 @@
               }
             },
             {
-              "id": "mod-manager",
+              "id": "bunkai-bar",
               "type": "block",
               "size": {
                 "px": 170
               },
               "content": {
-                "mod": "enders-mod-manager"
+                "mod": "bunkai",
+                "props": {
+                  "bar": true
+                }
               }
             }
           ]

@@ -1,7 +1,0 @@
-{
-  "place": "none",
-  "palette": [
-    { "title": "New review tab", "command": "enders-mod-manager.review-tab", "words": "bunkai kata review" },
-    { "title": "Toggle auto review tabs", "command": "enders-mod-manager.toggle-auto", "words": "bunkai kata review automatic" }
-  ]
-}
