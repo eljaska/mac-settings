@@ -2,7 +2,7 @@ import { appHome, readTextFile, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 
 // The mod's own record of review panes, readable by agents: { version, panes: { <pane>: { key, space, tab, repo, review } } }.
-const directory = () => `${appHome()}/data/kata`;
+const directory = () => `${appHome()}/data/bunkai`;
 const file = () => `${directory()}/state.json`;
 
 function parse(text) {

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """What kata reviews the calling agent works on, inside Herdr.
 
-  kata-here                      this agent's space, primary review and the reviews open in its space
-  kata-here open <repo>/<n>      open that review's tab in this space, without moving the person's view
-  kata-here assign <repo>/<n>    open it if needed, make it this agent's primary review and move this agent into
-                                 its tab; the person's view follows only if they were looking at this agent's tab
-  kata-here unassign             mark this agent as working on no review
+  bunkai                      this agent's space, primary review and the reviews open in its space
+  bunkai open <repo>/<n>      open that review's tab in this space, without moving the person's view
+  bunkai assign <repo>/<n>    open it if needed, make it this agent's primary review and move this agent into
+                              its tab; the person's view follows only if they were looking at this agent's tab
+  bunkai unassign             mark this agent as working on no review
 
 Prints JSON. The agent is $HC_TERMINAL_ID; Herdr sets it in every terminal it starts.
 """
@@ -19,10 +19,10 @@ import sys
 import tempfile
 import time
 
-LABEL = "kata.review"
+LABEL = "bunkai.review"
 UNASSIGNED = "unassigned"
 APP_HOME = os.environ.get("HERDR_APP_HOME") or os.path.expanduser("~/.config/herdr-app")
-STATE = os.path.join(APP_HOME, "data", "kata", "state.json")
+STATE = os.path.join(APP_HOME, "data", "bunkai", "state.json")
 
 
 def fail(message):
@@ -105,7 +105,7 @@ def open_review(space, review):
         return existing
     key = "k" + secrets.token_hex(6)
     props = json.dumps({"key": key, "repo": repo, "review": number})
-    made = run_json("herdr-app", "do", "tab.new", "--space", space, "--mod", "kata", "--props", props, "--focus", "false")
+    made = run_json("herdr-app", "do", "tab.new", "--space", space, "--mod", "bunkai", "--props", props, "--focus", "false")
     state = read_state()
     state["panes"][made["pane"]] = {"key": key, "space": space, "tab": made["tab"], "review": {"repo": repo, "review": number}}
     write_state(state)
