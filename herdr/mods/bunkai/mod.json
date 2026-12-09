@@ -3,6 +3,7 @@
   "palette": [
     { "title": "New review tab", "command": "tab.new", "args": { "mod": "bunkai", "props": { "terminal": true }, "focus": true }, "words": "bunkai kata review" },
     { "title": "Refresh bunkai panes", "command": "bunkai.refresh", "words": "bunkai kata reload restart review" },
-    { "title": "Toggle auto review tabs", "command": "bunkai.toggle-auto", "words": "bunkai kata review automatic" }
+    { "title": "Toggle auto review tabs", "command": "bunkai.toggle-auto", "words": "bunkai kata review automatic" },
+    { "title": "bunkai settings", "command": "bunkai.settings", "words": "bunkai kata server address url settings" }
   ]
 }

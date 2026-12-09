@@ -6,6 +6,7 @@ import {
 } from "herdr";
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
 import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
+import { Settings, openSettings } from "./settings.js";
 import { readState, updateState } from "./state.js";
 import { reviewRows, threadsByFile, resolution, expandChange, CARD_INDENT, LINE_HEIGHT } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
@@ -92,6 +93,10 @@ export default class Bunkai extends View {
     // A right-click menu is a popup copy of this mod; it only lists the pane's actions and hands the pick back.
     this.menu = given.menu ?? null;
     if (this.menu) return;
+    if (given.settings) {
+      this.settings = new Settings(cx);
+      return;
+    }
     if (given.bar) {
       this.bar = new StatusBar();
       if (!checking()) this.startTimers(cx);
@@ -162,6 +167,7 @@ export default class Bunkai extends View {
       for (;;) {
         const command = await nextCommand();
         if (command === "refresh") refreshPanes();
+        else if (command === "settings") openSettings();
         else this.bar?.command(command);
         cx.notify();
       }
@@ -1560,6 +1566,7 @@ export default class Bunkai extends View {
 
   render(cx) {
     if (this.menu) return this.renderMenu();
+    if (this.settings) return this.settings.render();
     if (this.bar) {
       if (!checking() && this.timersBuild !== BUILD) cx.spawn(async (cx) => this.startTimers(cx));
       return this.bar.render(cx);
@@ -1613,7 +1620,9 @@ export default class Bunkai extends View {
       .child(div().text_color(t.dim).child(this.choosingRepo ? "▴" : "▾"));
     let list;
     if (this.error) {
-      list = this.message(this.error, t, button("picker-retry", "Retry", (cx) => this.openPicker(this.picking, cx), t));
+      list = this.message(this.error, t, h_flex().gap(8)
+        .child(button("picker-retry", "Retry", (cx) => this.openPicker(this.picking, cx), t))
+        .child(button("picker-settings", "Server settings", () => openSettings(), t)));
     } else if (this.choosingRepo || !this.repo) {
       list = (this.repos ?? []).map((r) =>
         h_flex().id(`repo-${r.name}`).h(30).flex_none().px(14).gap(8).items_center().cursor_pointer()
@@ -1669,6 +1678,7 @@ export default class Bunkai extends View {
     if (this.error && !this.view) {
       return this.message(this.error, t, h_flex().gap(8)
         .child(button("review-retry", "Retry", (cx) => this.load(cx), t))
+        .child(button("review-settings", "Server settings", () => openSettings(), t))
         .child(button("review-close", "Close review", (cx) => this.closeReview(cx), t)));
     }
     if (!this.view) return this.message("Loading review…", t);

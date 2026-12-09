@@ -16,3 +16,5 @@ link them and reload a mod in Herdr whenever one of its files is saved.
   and Python 3 for its `bin/bunkai` helper. A block with
   `{ "mod": "bunkai", "props": { "bar": true } }` adds its status bar
   (new review tab, refresh panes, auto review tabs), as `enders-layout` does.
+  The kata server address is set from the palette's "bunkai settings"; it
+  defaults to `kata serve`'s `http://127.0.0.1:7878`.
