@@ -1,8 +1,8 @@
 // Ender's mod manager: sits in enders-layout's status bar and shapes new tabs.
 //
-// - "New review tab" (palette): a kata review pane with a terminal to its right.
+// - "New review tab" (palette): a bunkai review pane with a terminal to its right.
 // - Auto mode (the status bar toggle): a plain shell tab the person opens and
-//   looks at gets a kata pane on its left.
+//   looks at gets a bunkai pane on its left.
 //
 // It never polls: Herdr re-renders it whenever tabs, panes or focus change,
 // and each render compares what it sees with the tabs it already knows.
@@ -10,7 +10,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, focused, theme, run, checking, nextCommand } from "herdr";
 
-const KATA = "kata";
+const BUNKAI = "bunkai";
 const AUTO_KEY = "auto";
 // How long a just-made tab may take to show its pane before it's left alone.
 const SETTLE_MS = 5000;
@@ -29,7 +29,7 @@ export default class EndersModManager extends View {
     this.fresh = new Map();
     // Tabs being made into review tabs, by step.
     this.jobs = new Map();
-    // A "New review tab" waiting for its kata tab to appear.
+    // A "New review tab" waiting for its bunkai tab to appear.
     this.pending = null;
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -52,7 +52,7 @@ export default class EndersModManager extends View {
     const space = spaces().find((s) => s.id === here?.space) ?? spaces().find((s) => s.active);
     if (space?.machine) return;
     this.pending = { folder: here?.cwd ?? (space?.folder || null), at: Date.now() };
-    run("tab.new", { space: space?.id, mod: KATA, props: { key: newKey() }, focus: true });
+    run("tab.new", { space: space?.id, mod: BUNKAI, props: { key: newKey() }, focus: true });
   }
 
   // Decide what to do with each tab Herdr reports, at most once per tab.
@@ -75,7 +75,7 @@ export default class EndersModManager extends View {
       this.fresh.delete(id);
       this.seen.add(id);
       const only = list.length === 1 ? list[0] : null;
-      if (this.pending && only?.mod === KATA) {
+      if (this.pending && only?.mod === BUNKAI) {
         const { folder } = this.pending;
         this.pending = null;
         this.act(cx, () => {
@@ -84,20 +84,20 @@ export default class EndersModManager extends View {
         });
       } else if (this.auto && this.isPlainShellTab(tab, only)) {
         this.jobs.set(id, { shell: only.pane });
-        this.act(cx, () => run("pane.split", { pane: only.pane, direction: "right", mod: KATA, props: { key: newKey() } }));
+        this.act(cx, () => run("pane.split", { pane: only.pane, direction: "right", mod: BUNKAI, props: { key: newKey() } }));
       }
     }
 
-    // Once the kata pane shows up beside the shell, put it on the left.
+    // Once the bunkai pane shows up beside the shell, put it on the left.
     for (const [id, job] of this.jobs) {
       if (!live.has(id)) {
         this.jobs.delete(id);
         continue;
       }
-      const kata = panesOf(id).find((p) => p.mod === KATA);
-      if (!kata) continue;
+      const bunkai = panesOf(id).find((p) => p.mod === BUNKAI);
+      if (!bunkai) continue;
       this.jobs.delete(id);
-      this.act(cx, () => run("pane.swap", { pane: kata.pane, target: job.shell }));
+      this.act(cx, () => run("pane.swap", { pane: bunkai.pane, target: job.shell }));
     }
   }
 

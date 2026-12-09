@@ -13,17 +13,17 @@ import {
   removeTerminal, startCleanupAgent, syncProblem,
 } from "./github.js";
 
-const MOD = "kata";
+const MOD = "bunkai";
 // Roughly one monospace character at the diff's 11px text, for how far the code can scroll sideways.
 const CHAR_WIDTH = 6.7;
-const MENU = "kata.menu";
-const MENU_CLOSED = "kata.menu-closed";
+const MENU = "bunkai.menu";
+const MENU_CLOSED = "bunkai.menu-closed";
 // A click outside a popup closes it and still reaches the list; one landing this soon after is that click.
 const MENU_CLICK_GRACE_MS = 700;
 // The sidebar's width: dragged by the divider beside it, the same in every review pane, kept in shared state.
 const SIDEBAR_WIDTH = 280;
 const SIDEBAR_MIN = 220;
-const SIDEBAR_SHARED = "kata.sidebar-width";
+const SIDEBAR_SHARED = "bunkai.sidebar-width";
 const DIVIDER_WIDTH = 5;
 const DIFF_FETCHES = 6;
 const reviewLabel = (repo, number) => `${repo}#${number}`;
@@ -167,7 +167,7 @@ export default class Kata extends View {
     this.confirmDelete = false;
   }
 
-  // A copy can't ask which pane it is: find its record by key, else claim the kata pane in the focused tab.
+  // A copy can't ask which pane it is: find its record by key, else claim the bunkai pane in the focused tab.
   // A copy only starts once its tab is shown, so that tab is focused when this runs. A just-made pane can be
   // missing from panes() on the first try, so render retries a few times as Herdr's data catches up.
   identify(cx) {
@@ -612,7 +612,7 @@ export default class Kata extends View {
   renderMenu() {
     const t = theme();
     const { pane, key, half, items } = this.menu;
-    return v_flex().id("kata-menu").size_full().p(6).gap(2).bg(t.popover).text_color(t.foreground).text_size(13)
+    return v_flex().id("bunkai-menu").size_full().p(6).gap(2).bg(t.popover).text_color(t.foreground).text_size(13)
       .children(items.map(([action, label]) => div().id(`menu-${action}`).h(26).flex_none().px(10).flex().items_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(() => {
@@ -687,7 +687,7 @@ export default class Kata extends View {
   }
 
   // The person's Assign here, Move here and Unassign. The agent is told, since otherwise it only finds out the next
-  // time it runs kata-here. An agent that assigns itself (kata-here assign) isn't told: it already knows.
+  // time it runs bunkai. An agent that assigns itself (bunkai assign) isn't told: it already knows.
   assign(agent, value, cx) {
     const before = labelsByAgent().get(agent.address) ?? null;
     cx.spawn(async (cx) => {
@@ -711,7 +711,7 @@ export default class Kata extends View {
     };
     const after = named(label);
     const was = named(before);
-    const context = "Nothing to do unless asked; kata-here and the kata MCP's get_review give you its context.";
+    const context = "Nothing to do unless asked; bunkai and the kata MCP's get_review give you its context.";
     if (!after) {
       return `[kata] The person unassigned you from ${was ?? "your kata review"}. You stay where you are. Nothing to do unless asked.`;
     }
@@ -1476,7 +1476,7 @@ export default class Kata extends View {
     if (this.mode === "loading") body = this.message("Loading…", t);
     else if (this.mode === "picker") body = this.renderPicker(t);
     else body = this.renderReview(t);
-    return v_flex().id("kata").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
+    return v_flex().id("bunkai").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => {
         if (Math.abs(size.width - this.width) > 1) {
           this.width = size.width;
@@ -1636,8 +1636,8 @@ export default class Kata extends View {
     return v_flex().flex_none().border_b(1).border_color(t.border).bg(t.surface)
       .child(bar)
       .when(this.showSummary, (e) => e.child(div().max_h(200).flex_none().relative()
-        .child(div().id("kata-summary").max_h(200).overflow_y_scroll().px(14).pb(10).text_size(13)
-          .child(m.summary ? TextView.markdown("kata-summary-text", m.summary) : div().text_color(t.dim).child("No description")))));
+        .child(div().id("bunkai-summary").max_h(200).overflow_y_scroll().px(14).pb(10).text_size(13)
+          .child(m.summary ? TextView.markdown("bunkai-summary-text", m.summary) : div().text_color(t.dim).child("No description")))));
   }
 
   // ---- Sidebar width ---------------------------------------------------------
@@ -1674,7 +1674,7 @@ export default class Kata extends View {
   // Drag to resize the sidebar; double-click to put it back to its default width.
   renderSidebarDivider(t) {
     const dragging = Boolean(this.sidebarDrag);
-    return div().id("kata-sidebar-divider").w(DIVIDER_WIDTH).flex_none().h_full().flex().justify_center().cursor_col_resize()
+    return div().id("bunkai-sidebar-divider").w(DIVIDER_WIDTH).flex_none().h_full().flex().justify_center().cursor_col_resize()
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
@@ -1753,8 +1753,8 @@ export default class Kata extends View {
       .child(this.renderCommits(t))
       .child(header)
       .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("kata-tree").absolute().inset_0().overflow_y_scroll().p(4).children(rows))
-        .child(Scrollbar.vertical("kata-tree").absolute().inset_0()));
+        .child(v_flex().id("bunkai-tree").absolute().inset_0().overflow_y_scroll().p(4).children(rows))
+        .child(Scrollbar.vertical("bunkai-tree").absolute().inset_0()));
   }
 
   renderAgents(t) {
@@ -1802,7 +1802,7 @@ export default class Kata extends View {
         .child(div().font_semibold().child(`Agents (${here.length})`))
         .child(div().flex_1())
         .child(button("agent-new", "+ Agent", (cx) => this.newAgent(cx), t)))
-      .child(v_flex().id("kata-agents").max_h(166).overflow_y_scroll().py(2)
+      .child(v_flex().id("bunkai-agents").max_h(166).overflow_y_scroll().py(2)
         .children(rows.length ? rows : [div().px(10).py(6).text_size(11).text_color(t.dim).child("No agents in this space")]));
   }
 
@@ -1902,7 +1902,7 @@ export default class Kata extends View {
     return v_flex().flex_none().max_h(220).border_b(1).border_color(t.border)
       .child(header)
       .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("kata-commits").max_h(186).overflow_y_scroll().p(4).children(rows)));
+        .child(v_flex().id("bunkai-commits").max_h(186).overflow_y_scroll().p(4).children(rows)));
   }
 
   toggleChip(id, label, on, color, onClick, t) {
@@ -1922,7 +1922,7 @@ export default class Kata extends View {
           cx.stop_propagation();
         }
       })
-      .child(div().id("kata-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent).text_size(12)
+      .child(div().id("bunkai-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent).text_size(12)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(Input.new(this.searchInput).h_full().text_size(12).text_color(t.foreground)))
       .child(div().flex_none().text_size(11).text_color(t.dim).child(count))
@@ -1985,7 +1985,7 @@ export default class Kata extends View {
       const thread = this.threads.all.find((x) => x.comment.comment_id === this.thread);
       if (thread) drawer = threadDrawer(this, thread, t);
     }
-    const list = v_virtual_list("kata-diff", rows.length, rows.map((r) => r.height), (i) => rows[i].key, (range) => {
+    const list = v_virtual_list("bunkai-diff", rows.length, rows.map((r) => r.height), (i) => rows[i].key, (range) => {
       this.visibleStart = range.start;
       return rows.slice(range.start, range.end).map((row) => this.safeRow(row, t));
     }).track_scroll(this.scroll)
@@ -1996,7 +1996,7 @@ export default class Kata extends View {
       .child(this.renderToolbar(t))
       .when(this.searchOpen, (e) => e.child(this.renderSearch(t)))
       .child(this.renderFileBar(t))
-      .child(div().id("kata-diff-area").flex_1().min_h(0).relative().font_family(mono()).text_size(11)
+      .child(div().id("bunkai-diff-area").flex_1().min_h(0).relative().font_family(mono()).text_size(11)
         // The press before a click carries modifiers; the list's click report doesn't.
         .on_mouse_down("left", (event) => {
           this.shiftPressed = Boolean(event.modifiers?.shift);
@@ -2032,7 +2032,7 @@ export default class Kata extends View {
           }
         })
         .child(list)
-        .child(Scrollbar.vertical("kata-diff").viewport_from_layout().absolute().inset_0()))
+        .child(Scrollbar.vertical("bunkai-diff").viewport_from_layout().absolute().inset_0()))
       .when(Boolean(drawer), (e) => e.child(drawer));
   }
 

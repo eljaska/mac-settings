@@ -1,9 +1,9 @@
 import { agents, terminals, panes, hc, run } from "herdr";
 
-// An agent's primary review is its terminal's kata.review label: "<repo>/<number>", or "unassigned" (set by
+// An agent's primary review is its terminal's bunkai.review label: "<repo>/<number>", or "unassigned" (set by
 // Unassign) or no label at all. A review pane pulls the agents labelled with its review into its tab, and labels
 // unlabelled agents that appear in its tab; "unassigned" keeps an agent out of that.
-export const LABEL = "kata.review";
+export const LABEL = "bunkai.review";
 export const UNASSIGNED = "unassigned";
 export const reviewKey = (repo, number) => `${repo}/${number}`;
 

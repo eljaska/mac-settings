@@ -2,10 +2,10 @@ import { appHome, readTextFile } from "herdr";
 
 const DEFAULT_URL = "http://127.0.0.1:7878";
 
-// The server's address: data/kata/config.json's "url" in the Herdr home, else kata serve's default.
+// The server's address: data/bunkai/config.json's "url" in the Herdr home, else kata serve's default.
 let configured = null;
 function base() {
-  configured ??= readTextFile(`${appHome()}/data/kata/config.json`)
+  configured ??= readTextFile(`${appHome()}/data/bunkai/config.json`)
     .then((text) => (text ? JSON.parse(text).url : null) || DEFAULT_URL)
     .then((url) => url.replace(/\/+$/, ""))
     .catch(() => DEFAULT_URL);

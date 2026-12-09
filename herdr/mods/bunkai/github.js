@@ -183,7 +183,7 @@ export function cleanupTask({ repo, pr, root, tipChange, background }) {
 export function cleanupName(repoName, number) {
   const slug = repoName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
   const suffix = `-${number}`;
-  return `kata-tidy-${slug}`.slice(0, 32 - suffix.length) + suffix;
+  return `bunkai-tidy-${slug}`.slice(0, 32 - suffix.length) + suffix;
 }
 
 async function hcJson(args) {

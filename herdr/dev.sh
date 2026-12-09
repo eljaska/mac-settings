@@ -6,7 +6,7 @@
 # file alike; touching the link itself makes it reload.
 #
 #   herdr/dev.sh          watch every mod in herdr/mods
-#   herdr/dev.sh kata     watch only the kata mod
+#   herdr/dev.sh bunkai   watch only the bunkai mod
 set -eu
 
 herdr_src="$(cd "$(dirname "$0")" && pwd)"
