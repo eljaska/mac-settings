@@ -1,7 +1,11 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, TextView, InputState, Input } from "gpui-base";
-import { props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay, window } from "herdr";
+import {
+  props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay, window,
+  nextCommand,
+} from "herdr";
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
+import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
 import { readState, updateState } from "./state.js";
 import { reviewRows, threadsByFile, resolution, expandChange, CARD_INDENT, LINE_HEIGHT } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
@@ -13,7 +17,8 @@ import {
   removeTerminal, startCleanupAgent, syncProblem,
 } from "./github.js";
 
-const MOD = "bunkai";
+// Unique to this load of the module: a hot reload loads it again.
+const BUILD = `${Date.now()}-${Math.random()}`;
 // Roughly one monospace character at the diff's 11px text, for how far the code can scroll sideways.
 const CHAR_WIDTH = 6.7;
 const MENU = "bunkai.menu";
@@ -27,7 +32,6 @@ const SIDEBAR_SHARED = "bunkai.sidebar-width";
 const DIVIDER_WIDTH = 5;
 const DIFF_FETCHES = 6;
 const reviewLabel = (repo, number) => `${repo}#${number}`;
-const newKey = () => `k${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 const sameReview = (a, b) => Boolean(a && b && a.repo === b.repo && a.review === b.review);
 const livePanes = () => new Set(panes().map((p) => p.pane));
 const spaceOfTab = (tab) => spaces().find((s) => s.tabs.some((t) => t.id === tab)) ?? null;
@@ -82,17 +86,36 @@ const SYNTAX_COLORS = {
   function: (t) => t.ansi4,
 };
 
-export default class Kata extends View {
+export default class Bunkai extends View {
   init(_props, cx) {
     const given = props() ?? {};
     // A right-click menu is a popup copy of this mod; it only lists the pane's actions and hands the pick back.
     this.menu = given.menu ?? null;
     if (this.menu) return;
+    if (given.bar) {
+      this.bar = new StatusBar();
+      if (!checking()) this.startTimers(cx);
+      return;
+    }
     this.key = given.key ?? null;
+    this.companion = given.terminal ? { folder: given.folder ?? null } : null;
     this.current = given.repo && given.review ? { repo: given.repo, review: Number(given.review) } : null;
     this.pane = null;
     this.tab = null;
     this.space = null;
+    this.identifyAttempts = 0;
+    this.identifying = false;
+    this.scroll = VirtualListScrollHandle.new();
+    this.listening = 0;
+    this.restartSeen = shared(RESTART) ?? null;
+    this.resetPane();
+    if (checking()) return;
+    this.startTimers(cx);
+    this.identify(cx);
+  }
+
+  // Everything a pane holds besides which pane and review it is: what a refresh starts over.
+  resetPane() {
     this.mode = "loading";
     this.width = 1000;
     this.error = null;
@@ -104,16 +127,12 @@ export default class Kata extends View {
     this.choosingRepo = false;
     this.showArchived = false;
     this.openHere = new Map();
-    this.identifyAttempts = 0;
-    this.identifying = false;
-    this.scroll = VirtualListScrollHandle.new();
     this.moving = new Set();
     this.showOtherAgents = false;
     this.tellAgents = true;
     this.adopting = new Set();
     this.openInSpace = null;
     this.reconciled = null;
-    this.listening = 0;
     this.unified = false;
     this.scrollX = 0;
     this.showSummary = true;
@@ -133,10 +152,60 @@ export default class Kata extends View {
     this.pressX = 0;
     this.github = githubState(null);
     this.resetReview();
-    if (checking()) return;
+  }
+
+  // Timers and loops die with the code version that started them (a hot reload), so start them once per version.
+  startTimers(cx) {
+    if (this.timersBuild === BUILD) return;
+    this.timersBuild = BUILD;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "refresh") refreshPanes();
+        else this.bar?.command(command);
+        cx.notify();
+      }
+    });
+    if (this.bar) return;
     // The list tells us which rows it drew, not where it scrolled; check that a few times a second for the current file.
     cx.timer.every(200, (cx) => this.followScroll(cx));
-    this.identify(cx);
+  }
+
+  // cx.notify() throws during render, and a task spawned there starts running before render returns; the await
+  // moves fn past it.
+  afterRender(cx, fn) {
+    cx.spawn(async (cx) => {
+      await null;
+      fn(cx);
+      cx.notify();
+    });
+  }
+
+  // The first time a "New review tab" pane is known, it opens the agent's terminal to its right.
+  openCompanion() {
+    const companion = this.companion;
+    this.companion = null;
+    if (!companion || !this.tab || panes().filter((p) => p.tab === this.tab).length !== 1) return;
+    run("pane.focus", { pane: this.pane });
+    run("terminal.open", { place: "right", ...(companion.folder ? { folder: companion.folder } : {}) });
+  }
+
+  // "Refresh bunkai panes": fresh state and the current code, same pane and review. A hot reload swaps a pane's
+  // code but keeps its state, so this is how panes pick up a new version of the mod without being reopened.
+  restart(cx) {
+    const current = this.current;
+    this.listening = (this.listening ?? 0) + 1;
+    this.resetPane();
+    this.current = current;
+    this.startTimers(cx);
+    if (!this.pane) {
+      this.identifyAttempts = 0;
+      this.identify(cx);
+    } else if (current) {
+      this.load(cx);
+    } else {
+      this.openPicker("empty", cx);
+    }
   }
 
   resetReview() {
@@ -193,6 +262,7 @@ export default class Kata extends View {
           if (record && "review" in record) this.current = record.review;
           await this.persist();
           this.notice = null;
+          this.openCompanion();
         }
       } catch (e) {
         this.notice = `Couldn't record this pane: ${e}`;
@@ -1468,6 +1538,15 @@ export default class Kata extends View {
 
   render(cx) {
     if (this.menu) return this.renderMenu();
+    if (this.bar) {
+      if (!checking() && this.timersBuild !== BUILD) cx.spawn(async (cx) => this.startTimers(cx));
+      return this.bar.render(cx);
+    }
+    const restart = shared(RESTART) ?? null;
+    if (!checking() && restart !== this.restartSeen) {
+      this.restartSeen = restart;
+      this.afterRender(cx, (cx) => this.restart(cx));
+    }
     this.takeMenuPick(cx);
     if (!checking() && !this.pane && !this.identifying && this.identifyAttempts < 5) this.identify(cx);
     this.maybeReconcile(cx);
