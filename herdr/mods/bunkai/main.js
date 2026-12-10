@@ -559,6 +559,14 @@ export default class Bunkai extends View {
     });
   }
 
+  // The review's revset now points somewhere else: kata records that as the next patchset, which is then shown.
+  newPatchset(cx) {
+    this.mutate(cx, (target) => kata.refreshReview(target.repo, target.review), () => {
+      this.patchset = null;
+      this.compare = null;
+    });
+  }
+
   async sessionId(target) {
     const existing = this.view?.drafts?.session;
     if (existing && existing.status === "draft") return existing.session_id;
