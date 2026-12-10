@@ -52,7 +52,9 @@ export function composerDrawer(pane, t) {
     .child(field(t, 110, open.input))
     .child(h_flex().gap(8).items_center()
       .child(div().flex_1().text_size(11).text_color(open.error ? t.ansi1 : t.dim)
-        .child(open.error ?? (open.kind === "line" ? "Shift-click another line to make it a range · saved as a draft until you publish" : "Saved as a draft until you publish")))
+        .child(open.error ?? (open.kind === "line"
+          ? "Shift-click another line to make it a range · ⌘↩ saves a draft until you publish"
+          : "⌘↩ saves a draft until you publish")))
       .child(button("composer-cancel", "Cancel", (cx) => pane.cancelComposer(cx), t))
       .child(button("composer-save", open.editing ? "Save" : "Add draft", (cx) => pane.saveComposer(cx), t, true))));
 }
