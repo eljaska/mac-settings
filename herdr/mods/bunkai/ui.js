@@ -21,6 +21,35 @@ export function button(id, text, onClick, t, primary = false) {
     .child(text);
 }
 
+// Herdr's textarea adds the line for every Enter, Cmd+Enter included, before reporting a submit carrying the keys held,
+// and no handler sees the key first. Only Cmd+Enter (secondary) submits, after taking back the break it added and
+// putting the cursor back where it was.
+export function onCommandEnter(input, submit) {
+  let before = input.value();
+  let now = before;
+  input.on("change", () => {
+    before = now;
+    now = input.value();
+  });
+  input.on("submit", (event, cx) => {
+    if (!event?.secondary) return;
+    const at = breakAdded(before, input.value());
+    if (at >= 0) {
+      input.set_value(before);
+      input.set_selected_range({ start: at, end: at });
+    }
+    submit(cx);
+  });
+}
+
+// Where after is before with one line break added, or -1.
+function breakAdded(before, after) {
+  if (after.length !== before.length + 1) return -1;
+  let i = 0;
+  while (i < before.length && before[i] === after[i]) i++;
+  return after[i] === "\n" && after.slice(i + 1) === before.slice(i) ? i : -1;
+}
+
 // What stands in for a button while its action runs: the same size, no hover and nothing to click.
 export function busy(text, t) {
   return div().h(26).px(10).flex().flex_none().items_center().rounded(6).text_size(12).border_1().border_color(t.border)
