@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, TextView, InputState, Input } from "gpui-base";
 import {
-  props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay,
+  props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, shared, setShared, openOverlay, closeOverlay,
   window, nextCommand,
 } from "herdr";
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
@@ -12,7 +12,7 @@ import { readState, updateState } from "./state.js";
 import { reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, LINE_HEIGHT, REVEAL_STEP } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
 import { composerDrawer, threadDrawer } from "./drawer.js";
-import { agentsInSpace, checkLabel, labelsByAgent, moveAgent, promptHasText, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
+import { agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, queueMessage, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
 import { FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors } from "./ui.js";
 import {
   checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, hasCommand, mergeBlocker,
@@ -869,7 +869,7 @@ export default class Bunkai extends View {
     cx.spawn(async (cx) => {
       try {
         await setLabel(agent.address, mine);
-        await this.sendToAgents([agent.address], this.reviewNote(mine, null, "adopted"), cx);
+        await this.messageAgents([agent.address], this.reviewNote(mine, null, "adopted"), cx);
       } catch (e) {
         this.notice = e.message;
       }
@@ -885,7 +885,7 @@ export default class Bunkai extends View {
     cx.spawn(async (cx) => {
       try {
         await setLabel(agent.address, value);
-        if (value !== before) await this.sendToAgents([agent.address], this.reviewNote(value, before, "assigned"), cx);
+        if (value !== before) await this.messageAgents([agent.address], this.reviewNote(value, before, "assigned"), cx);
       } catch (e) {
         this.notice = e.message;
       }
@@ -1047,7 +1047,7 @@ export default class Bunkai extends View {
     }
     const agents = this.agentsOnReview();
     if (agents.length) {
-      await this.sendToAgents([agents[0]], cleanupTask({ ...info, background: false }), cx);
+      await this.messageAgents([agents[0]], cleanupTask({ ...info, background: false }), cx);
       g.cleanup = { state: "told", address: agents[0] };
       return;
     }
@@ -1530,54 +1530,33 @@ export default class Bunkai extends View {
     return agentsInSpace(this.space).filter((a) => labels.get(a.address) === mine).map((a) => a.address);
   }
 
-  // Publishing types a short note into each agent on this review, so it picks the new comments up without being asked.
-  // An agent whose prompt has the person's text in it is told once that prompt is empty, checked every few seconds.
+  // Publishing leaves a short note for each agent on this review, so it picks the new comments up without being asked.
   async tellAgentsAbout(target, what, addresses, cx) {
     const text = `[kata] I published ${what} on ${target.repo}#${target.review}. Read them with the kata MCP (get_review, repo "${target.repo}", review ${target.review}) and address them.`;
-    await this.sendToAgents(addresses, text, cx);
+    await this.messageAgents(addresses, text, cx);
   }
 
-  async sendToAgents(addresses, text, cx) {
+  // Leaves the note in each agent's inbox. One running bunkai wait gets it at once; the rest when they next run bunkai.
+  async messageAgents(addresses, text, _cx) {
     if (!addresses.length) return;
+    const review = this.current ? reviewKey(this.current.repo, this.current.review) : null;
+    const sent = [];
+    const queued = [];
     const failed = [];
-    let told = 0;
-    const send = async (address) => {
-      const result = await hc(["send", address, text]);
-      if (result.code !== 0) failed.push(address);
-      else told += 1;
-    };
-    const waiting = [];
     for (const address of addresses) {
-      if (await promptHasText(address)) waiting.push(address);
-      else await send(address);
+      try {
+        await queueMessage(address, { at: Date.now(), review, text });
+        if (await isListening(address)) sent.push(address);
+        else queued.push(address);
+      } catch (e) {
+        failed.push(`${address} (${e?.message ?? e})`);
+      }
     }
-    const report = () => {
-      this.told = told ? `Told ${told} agent${told === 1 ? "" : "s"}` : null;
-      const parts = [];
-      if (waiting.length) parts.push(`Will tell ${waiting.join(", ")} once its prompt is empty`);
-      if (failed.length) parts.push(`Couldn't tell ${failed.join(", ")}`);
-      this.notice = parts.length ? parts.join(" · ") : null;
-    };
-    report();
-    if (!waiting.length) return;
-    cx.spawn(async (cx) => {
-      const deadline = Date.now() + 10 * 60 * 1000;
-      while (waiting.length && Date.now() < deadline) {
-        await new Promise((resolve) => cx.timer.after(3000, () => resolve()));
-        for (const address of [...waiting]) {
-          if (await promptHasText(address)) continue;
-          waiting.splice(waiting.indexOf(address), 1);
-          await send(address);
-        }
-        report();
-        cx.notify();
-      }
-      if (waiting.length) {
-        failed.push(...waiting.splice(0));
-        report();
-        cx.notify();
-      }
-    });
+    const parts = [];
+    if (sent.length) parts.push(`Sent to ${sent.join(", ")}`);
+    if (queued.length) parts.push(`Queued for ${queued.join(", ")} until it runs bunkai`);
+    this.told = parts.length ? parts.join(" · ") : null;
+    this.notice = failed.length ? `Couldn't leave a message for ${failed.join(", ")}` : null;
   }
 
   // ---- Picker --------------------------------------------------------------
