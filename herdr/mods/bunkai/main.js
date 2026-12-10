@@ -16,7 +16,9 @@ import {
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
 import { threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, queueMessage, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
-import { FLAGS, FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors } from "./ui.js";
+import {
+  FLAGS, FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors, onCommandEnter,
+} from "./ui.js";
 import {
   checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, hasCommand, mergeBlocker,
   mergePullRequest, removeTerminal, startCleanupAgent, syncProblem,
@@ -1311,8 +1313,7 @@ export default class Bunkai extends View {
   openComposer(target, cx, draft = null) {
     const keep = this.composer && !this.composer.editing && !draft;
     const input = keep ? this.composer.input : TextareaState.new({ placeholder: "Leave a comment", value: draft?.body ?? "" });
-    // Enter in a textarea adds the line and still reports a submit; only Cmd+Enter (secondary) saves.
-    if (!keep) input.on("submit", (event, cx) => event?.secondary && this.saveComposer(cx));
+    if (!keep) onCommandEnter(input, (cx) => this.saveComposer(cx));
     this.composer = {
       ...target,
       editing: draft?.comment_id ?? null,
@@ -1334,7 +1335,7 @@ export default class Bunkai extends View {
     this.thread = id;
     if (!thread.comment.draft && this.reply?.id !== id) {
       const input = TextareaState.new({ placeholder: "Reply" });
-      input.on("submit", (event, cx) => event?.secondary && this.respond(id, "comment", cx));
+      onCommandEnter(input, (cx) => this.respond(id, "comment", cx));
       this.reply = { id, input };
     }
     this.bump();
