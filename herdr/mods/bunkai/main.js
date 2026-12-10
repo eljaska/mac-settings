@@ -2414,15 +2414,17 @@ export default class Bunkai extends View {
           .child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.added}`))
           .child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.removed}`));
       }
+      // The band between hunks (their headers and the rows that show what's hidden) is tinted, so a block of code
+      // visibly starts and ends.
       case "hunk":
-        return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.dim)
+        return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(`${t.accent}1a`).text_color(t.dim)
           .when(row.split, (e) => e.child(this.splitDivider(t)))
           .child(div().relative().child(row.text));
       case "composer":
         return this.composerRow(row, t);
       case "expand":
-        return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.accent).text_size(11)
-          .cursor_pointer().hover((s) => s.bg(t.hover)).font_family(settings().ui_font ?? "Geist")
+        return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(`${t.accent}1a`).text_color(t.accent)
+          .text_size(11).cursor_pointer().hover((s) => s.bg(`${t.accent}33`)).font_family(settings().ui_font ?? "Geist")
           .when(row.split, (e) => e.child(this.splitDivider(t)))
           .child(div().relative().child(row.text));
       case "note":
