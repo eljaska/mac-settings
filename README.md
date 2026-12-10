@@ -18,3 +18,6 @@ link them and reload a mod in Herdr whenever one of its files is saved.
   (new review tab, refresh panes, auto review tabs), as `enders-layout` does.
   The kata server address is set from the palette's "bunkai settings"; it
   defaults to `kata serve`'s `http://127.0.0.1:7878`.
+  When it can't reach kata, the pane offers to install jj and kata (from
+  [martint/kata](https://github.com/martint/kata)) and to start `kata serve`
+  for the current repo, each in a terminal tab.
