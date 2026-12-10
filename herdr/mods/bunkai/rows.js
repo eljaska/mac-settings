@@ -9,6 +9,8 @@ const MARKER_HEIGHT = 16;
 const TEXT_LINE = 17;
 const CHAR_WIDTH = 7;
 export const CARD_INDENT = 88;
+// A card in one half of the split view starts past that half's line numbers.
+export const SPLIT_CARD_INDENT = 72;
 
 const raw = (content) => (content ?? "").replace(/\r?\n$/, "");
 
@@ -94,8 +96,8 @@ export function resolution(thread) {
 }
 
 // A thread card's drawn height, estimated from its text so the virtual list can place it.
-function cardHeight(thread, width) {
-  const columns = Math.max(30, Math.floor((width - CARD_INDENT - 40) / CHAR_WIDTH));
+function cardHeight(thread, width, indent = CARD_INDENT) {
+  const columns = Math.max(20, Math.floor((width - indent - 40) / CHAR_WIDTH));
   const entries = [thread.comment, ...thread.responses];
   return entries.reduce((height, entry) => height + 22 + (entry.body ? wrappedLines(entry.body, columns) * TEXT_LINE : 0), 30);
 }
@@ -267,6 +269,11 @@ export function reviewRows(files, changes, threads, width, ui) {
       // A resolved thread stays a marker even while open in the drawer, so its history shows once.
       if (inline && resolved) {
         rows.push({ key: `marker:${id}`, kind: "marker", file: path, thread: t, selected: ui.thread === id, under, height: MARKER_HEIGHT });
+      } else if (under?.split) {
+        // Side by side, a card sits in the half its comment was written on, as in kata's web view.
+        const half = t.comment.side === "base" ? "left" : "right";
+        rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, half,
+          height: cardHeight(t, width / 2, SPLIT_CARD_INDENT) });
       } else {
         rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, height: cardHeight(t, width) });
       }
@@ -312,7 +319,7 @@ export function reviewRows(files, changes, threads, width, ui) {
       // Expanders: one row that shows everything when little is hidden, else one per direction there's a hunk on.
       if (hunk.kind === "gap") {
         const expander = (dir, text) =>
-          rows.push({ key: `expand:${path}:${hunk.index}:${dir}`, kind: "expand", file: path, gap: hunk.index, dir, text, height: LINE_HEIGHT });
+          rows.push({ key: `expand:${path}:${hunk.index}:${dir}`, kind: "expand", file: path, gap: hunk.index, dir, text, split, height: LINE_HEIGHT });
         const few = hunk.hidden != null && hunk.hidden <= REVEAL_STEP;
         const count = (n) => `${n} hidden line${n === 1 ? "" : "s"}`;
         if (few && hunk.above && hunk.below) expander("all", `↕  Show ${count(hunk.hidden)}`);
@@ -321,7 +328,8 @@ export function reviewRows(files, changes, threads, width, ui) {
         else {
           if (hunk.above) expander("down", `↓  Show ${REVEAL_STEP} more lines`);
           if (hunk.above && hunk.below && hunk.hidden != null) {
-            rows.push({ key: `hidden:${path}:${hunk.index}`, kind: "expand", file: path, gap: hunk.index, dir: "all", text: `⋯  ${count(hunk.hidden)}`, height: LINE_HEIGHT });
+            rows.push({ key: `hidden:${path}:${hunk.index}`, kind: "expand", file: path, gap: hunk.index, dir: "all", text: `⋯  ${count(hunk.hidden)}`, split,
+              height: LINE_HEIGHT });
           }
           if (hunk.below) expander("up", `↑  Show ${REVEAL_STEP} more lines`);
         }
@@ -339,7 +347,7 @@ export function reviewRows(files, changes, threads, width, ui) {
         continue;
       }
       const range = (r) => (r ? `${r.start},${Math.max(0, r.end - r.start)}` : "0,0");
-      rows.push({ key: `hunk:${at}`, kind: "hunk", file: path, text: `@@ -${range(hunk.base_range)} +${range(hunk.tip_range)} @@`, height: HUNK_HEIGHT });
+      rows.push({ key: `hunk:${at}`, kind: "hunk", file: path, text: `@@ -${range(hunk.base_range)} +${range(hunk.tip_range)} @@`, split, height: HUNK_HEIGHT });
       if (!split) {
         for (const [lineIndex, line] of hunk.lines.entries()) {
           const side = line.origin === "removed" ? "base" : "tip";

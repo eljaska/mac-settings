@@ -9,7 +9,7 @@ import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
 import { Settings, openSettings } from "./settings.js";
 import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
-import { reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, LINE_HEIGHT, REVEAL_STEP } from "./rows.js";
+import { reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, LINE_HEIGHT, REVEAL_STEP, SPLIT_CARD_INDENT } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
 import { composerDrawer, threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, queueMessage, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
@@ -2395,10 +2395,14 @@ export default class Bunkai extends View {
           .child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.removed}`));
       }
       case "hunk":
-        return div().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.dim).child(row.text);
+        return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.dim)
+          .when(row.split, (e) => e.child(this.splitDivider(t)))
+          .child(div().relative().child(row.text));
       case "expand":
-        return div().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.accent).text_size(11)
-          .cursor_pointer().hover((s) => s.bg(t.hover)).font_family(settings().ui_font ?? "Geist").child(row.text);
+        return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.accent).text_size(11)
+          .cursor_pointer().hover((s) => s.bg(t.hover)).font_family(settings().ui_font ?? "Geist")
+          .when(row.split, (e) => e.child(this.splitDivider(t)))
+          .child(div().relative().child(row.text));
       case "note":
         return div().w_full().h(row.height).flex_none().px(12).flex().items_center().text_color(row.error ? t.ansi1 : t.dim).child(row.text);
       case "thread":
@@ -2444,8 +2448,8 @@ export default class Bunkai extends View {
   underlay(row, t) {
     const under = row.under;
     if (!under) return null;
-    const tint = (origin, empty) => {
-      const box = div().flex_1().h_full();
+    const tint = (origin, empty, half = true) => {
+      const box = half ? div().w_1_2().flex_none().h_full() : div().size_full();
       if (empty) return box.bg(t.raised);
       return this.lineTint(box, origin, false, t);
     };
@@ -2454,7 +2458,7 @@ export default class Bunkai extends View {
         .child(tint(under.left, under.left == null))
         .child(tint(under.right, under.right == null));
     }
-    return h_flex().absolute().inset_0().child(tint(under.origin, false));
+    return h_flex().absolute().inset_0().child(tint(under.origin, false, false));
   }
 
   // An overlay over the whole row whose hover style shows a "+" in the left gutter and tints the row, as the
@@ -2486,7 +2490,9 @@ export default class Bunkai extends View {
   }
 
   splitHalf(half, t, divider, match) {
-    const box = h_flex().relative().flex_1().min_w(0).h_full().gap(6).pl(14).overflow_hidden().when(divider, (e) => e.border_l(1).border_color(t.border));
+    // Every side-by-side row splits at exactly half, the divider being the right half's left edge, so it lines up.
+    const box = h_flex().relative().w_1_2().flex_none().min_w(0).h_full().gap(6).pl(14).overflow_hidden()
+      .when(divider, (e) => e.border_l(1).border_color(t.border));
     if (!half) return box.bg(`${t.raised}`);
     const marker = half.origin === "added" ? "+" : half.origin === "removed" ? "−" : " ";
     const mark = this.hoverMark(half, t);
@@ -2495,6 +2501,13 @@ export default class Bunkai extends View {
       .child(div().w(10).flex_none().text_color(half.origin === "added" ? diffColors(t).add : diffColors(t).remove).child(marker))
       .child(this.code(half.pieces, half.origin, t))
       .when(Boolean(mark), (e) => e.child(mark));
+  }
+
+  // The line between the halves, for a row that spans both so the divider runs unbroken down a side-by-side diff.
+  splitDivider(t) {
+    return h_flex().absolute().inset_0()
+      .child(div().w_1_2().flex_none().h_full())
+      .child(div().w_1_2().flex_none().h_full().border_l(1).border_color(t.border));
   }
 
   splitRow(row, t) {
@@ -2517,12 +2530,23 @@ export default class Bunkai extends View {
         .when(first && state !== "open", (e) => e.child(chip(state === "resolved" ? "Resolved" : "Won't fix", t.ansi2, t))))
       .when(Boolean(item.body), (e) => e.child(div().text_size(12).child(item.body)));
     const under = this.underlay(row, t);
+    const card = v_flex().size_full().overflow_hidden().gap(4).px(8).py(6).rounded(6).bg(t.surface).border_1()
+      .border_color(selected ? t.accent : row.match ? t.ansi3 : t.border).font_family(settings().ui_font ?? "Geist").text_size(12)
+      .child(entry(comment, true))
+      .children(responses.map((r) => entry(r, false)));
+    if (row.half) {
+      // Exactly half each: with flex_1, the card's padding would widen its half and move the divider.
+      const slot = (mine, divider) => div().relative().w_1_2().flex_none().min_w(0).h_full()
+        .when(divider, (e) => e.border_l(1).border_color(t.border))
+        .when(mine, (e) => e.pl(SPLIT_CARD_INDENT).pr(12).py(3).child(card));
+      return h_flex().relative().w_full().h(row.height).flex_none()
+        .when(Boolean(under), (e) => e.child(under))
+        .child(slot(row.half === "left", false))
+        .child(slot(row.half === "right", true));
+    }
     return div().relative().w_full().h(row.height).flex_none().pl(CARD_INDENT).pr(12).py(3)
       .when(Boolean(under), (e) => e.child(under))
-      .child(v_flex().size_full().overflow_hidden().gap(4).px(8).py(6).rounded(6).bg(t.surface).border_1()
-        .border_color(selected ? t.accent : row.match ? t.ansi3 : t.border).font_family(settings().ui_font ?? "Geist").text_size(12)
-        .child(entry(comment, true))
-        .children(responses.map((r) => entry(r, false))));
+      .child(card);
   }
 
   threadMarker(row, t) {
