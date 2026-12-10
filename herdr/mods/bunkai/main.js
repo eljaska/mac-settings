@@ -1283,7 +1283,8 @@ export default class Bunkai extends View {
   openComposer(target, cx, draft = null) {
     const keep = this.composer && !this.composer.editing && !draft;
     const input = keep ? this.composer.input : TextareaState.new({ placeholder: "Leave a comment", value: draft?.body ?? "" });
-    if (!keep) input.on("submit", (_e, cx) => this.saveComposer(cx));
+    // Enter in a textarea adds the line and still reports a submit; only Cmd+Enter (secondary) saves.
+    if (!keep) input.on("submit", (event, cx) => event?.secondary && this.saveComposer(cx));
     this.composer = {
       ...target,
       editing: draft?.comment_id ?? null,
@@ -1305,7 +1306,7 @@ export default class Bunkai extends View {
     this.thread = id;
     if (!thread.comment.draft && this.reply?.id !== id) {
       const input = TextareaState.new({ placeholder: "Reply" });
-      input.on("submit", (_e, cx) => this.respond(id, "comment", cx));
+      input.on("submit", (event, cx) => event?.secondary && this.respond(id, "comment", cx));
       this.reply = { id, input };
     }
     this.bump();
