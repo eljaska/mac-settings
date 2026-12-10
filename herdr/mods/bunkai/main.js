@@ -9,7 +9,7 @@ import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
 import { Settings, openSettings } from "./settings.js";
 import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
-import { reviewRows, threadsByFile, resolution, expandChange, CARD_INDENT, LINE_HEIGHT } from "./rows.js";
+import { reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, LINE_HEIGHT, REVEAL_STEP } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
 import { composerDrawer, threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, labelsByAgent, moveAgent, promptHasText, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
@@ -228,6 +228,7 @@ export default class Bunkai extends View {
     this.drift = null;
     this.scrollX = 0;
     this.expanded = new Map();
+    this.reveals = new Map();
     this.changes = new Map();
     this.files = [];
     this.tree = null;
@@ -241,6 +242,7 @@ export default class Bunkai extends View {
     this.openTops = new Set();
     this.scope = null;
     this.expanded = new Map();
+    this.reveals = new Map();
     this.currentFile = null;
     this.visibleStart = 0;
     this.drawer = null;
@@ -391,15 +393,67 @@ export default class Bunkai extends View {
     this.bump();
   }
 
-  // Fetched hunks for what's shown, with files expanded to their full contents swapped in.
+  // Fetched hunks for what's shown, with files expanded to their full contents swapped in, and the lines around
+  // hunks that the expanders revealed. Each result is kept per change, so a file's highlighting isn't redone.
   activeChanges() {
     const base = this.scope ? this.scope.changes : this.changes;
-    if (!this.expanded.size) return base;
+    const scope = this.scope?.commit.change_id ?? null;
     const out = new Map(base);
     for (const [path, entry] of this.expanded) {
-      if (entry.scope === (this.scope?.commit.change_id ?? null) && entry.change) out.set(path, entry.change);
+      if (entry.scope === scope && entry.change) out.set(path, entry.change);
+    }
+    this.revealed ??= new WeakMap();
+    const status = new Map(this.files.map((f) => [f.path, f.status]));
+    for (const [path, change] of out) {
+      // An added or deleted file's one hunk is the whole file.
+      if (!change?.hunks || status.get(path) === "added" || status.get(path) === "deleted") continue;
+      const entry = this.reveals.get(path);
+      const reveal = entry?.scope === scope ? entry : null;
+      const key = reveal ? `${reveal.text != null}|${JSON.stringify([...reveal.gaps])}` : "";
+      const cached = this.revealed.get(change);
+      if (cached?.key === key) {
+        out.set(path, cached.result);
+        continue;
+      }
+      const result = revealGaps(change, reveal?.text ?? null, reveal?.gaps ?? null);
+      this.revealed.set(change, { key, result });
+      out.set(path, result);
     }
     return out;
+  }
+
+  // An expander's press: more of the hidden lines above or below a hunk, or all of them. The file's text is
+  // fetched on the first press; until it arrives the press is remembered and the rows stay as they were.
+  revealLines(path, gap, dir, cx) {
+    const scope = this.scope?.commit.change_id ?? null;
+    let entry = this.reveals.get(path);
+    if (!entry || entry.scope !== scope) {
+      entry = { scope, gaps: new Map(), text: null, loading: false };
+      this.reveals.set(path, entry);
+    }
+    const shown = { up: 0, down: 0, ...entry.gaps.get(gap) };
+    if (dir === "all") shown.down = 1e9;
+    else if (dir === "up") shown.up += REVEAL_STEP;
+    else shown.down += REVEAL_STEP;
+    entry.gaps.set(gap, shown);
+    this.bump();
+    cx.notify();
+    if (entry.text != null || entry.loading) return;
+    entry.loading = true;
+    const target = this.current;
+    const commit = this.scope ? this.scope.diff.tip_commit : this.view.diff.tip;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await kata.fileText(target.repo, commit, path);
+        if (this.reveals.get(path) === entry) entry.text = text;
+      } catch (e) {
+        this.reveals.delete(path);
+        this.notice = e.message;
+      }
+      entry.loading = false;
+      this.bump();
+      cx.notify();
+    });
   }
 
   isExpanded(path) {
@@ -422,7 +476,7 @@ export default class Bunkai extends View {
     cx.spawn(async (cx) => {
       try {
         const text = await kata.fileText(target.repo, commit, file.path);
-        const change = this.activeChanges().get(file.path);
+        const change = (this.scope ? this.scope.changes : this.changes).get(file.path);
         if (change && this.expanded.get(file.path) === entry) entry.change = expandChange(change, text);
       } catch (e) {
         this.expanded.delete(file.path);
@@ -445,6 +499,7 @@ export default class Bunkai extends View {
     const target = this.current;
     this.scopeLoading = commit.change_id;
     this.expanded = new Map();
+    this.reveals = new Map();
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -1187,6 +1242,7 @@ export default class Bunkai extends View {
     else if (row.kind === "line") this.clickUnified(row, cx);
     else if (row.kind === "split") this.clickSplit(row, cx);
     else if (row.kind === "thread" || row.kind === "marker") this.openThread(row.thread, cx);
+    else if (row.kind === "expand") this.revealLines(row.file, row.gap, row.dir, cx);
     else if (row.kind === "fold") this.toggleTopComments(row.file, cx);
   }
 
@@ -2330,6 +2386,9 @@ export default class Bunkai extends View {
       }
       case "hunk":
         return div().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.dim).child(row.text);
+      case "expand":
+        return div().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.accent).text_size(11)
+          .cursor_pointer().hover((s) => s.bg(t.hover)).font_family(settings().ui_font ?? "Geist").child(row.text);
       case "note":
         return div().w_full().h(row.height).flex_none().px(12).flex().items_center().text_color(row.error ? t.ansi1 : t.dim).child(row.text);
       case "thread":
