@@ -241,6 +241,8 @@ export default class Bunkai extends View {
     this.collapsedFolders = new Set();
     this.openTops = new Set();
     this.scope = null;
+    this.scopeLoading = null;
+    this.commitDiffs = new Map();
     this.expanded = new Map();
     this.reveals = new Map();
     this.currentFile = null;
@@ -370,7 +372,11 @@ export default class Bunkai extends View {
     const patchsetChanged = this.view && view.manifest.current_patchset !== this.view.manifest.current_patchset;
     if (patchsetChanged) this.changes = new Map();
     this.view = view;
-    if (patchsetChanged) this.scope = null;
+    if (patchsetChanged) {
+      this.scope = null;
+      this.scopeLoading = null;
+      this.commitDiffs = new Map();
+    }
     this.derive();
   }
 
@@ -487,32 +493,49 @@ export default class Bunkai extends View {
     });
   }
 
-  // Selecting the selected commit again goes back to all commits.
+  // The commit picked last, whether its diff has arrived or not; null is all commits.
+  wantedCommit() {
+    return this.scopeLoading ?? this.scope?.commit.change_id ?? null;
+  }
+
+  // Selecting the selected commit again goes back to all commits. Only the diff of the commit picked last is shown:
+  // one that arrives after another pick, or after going back to all, is kept for later and not shown.
   selectCommit(commit, cx) {
-    if (!commit || this.scope?.commit.change_id === commit.change_id) {
+    this.expanded = new Map();
+    this.reveals = new Map();
+    if (!commit || this.wantedCommit() === commit.change_id) {
+      this.scopeLoading = null;
       this.scope = null;
       this.derive();
       this.scroll.scroll_to_item(0, "top");
       cx.notify();
       return;
     }
+    const show = (diff) => {
+      this.scopeLoading = null;
+      this.scope = { commit, diff, changes: new Map(diff.files.map((f) => [f.path, f])) };
+      this.derive();
+      this.scroll.scroll_to_item(0, "top");
+    };
+    const cached = this.commitDiffs.get(commit.change_id);
+    if (cached) {
+      show(cached);
+      cx.notify();
+      return;
+    }
     const target = this.current;
+    const diffs = this.commitDiffs;
     this.scopeLoading = commit.change_id;
-    this.expanded = new Map();
-    this.reveals = new Map();
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         const diff = await kata.commitDiff(target.repo, target.review, commit.change_id);
-        if (sameReview(this.current, target) && this.scopeLoading === commit.change_id) {
-          this.scope = { commit, diff, changes: new Map(diff.files.map((f) => [f.path, f])) };
-          this.derive();
-          this.scroll.scroll_to_item(0, "top");
-        }
+        diffs.set(commit.change_id, diff);
+        if (sameReview(this.current, target) && this.scopeLoading === commit.change_id) show(diff);
       } catch (e) {
+        if (this.scopeLoading === commit.change_id) this.scopeLoading = null;
         this.notice = e.message;
       }
-      this.scopeLoading = null;
       cx.notify();
     });
   }
@@ -520,7 +543,8 @@ export default class Bunkai extends View {
   stepCommit(by, cx) {
     const commits = this.view?.commits ?? [];
     if (!commits.length) return;
-    const at = this.scope ? commits.findIndex((c) => c.change_id === this.scope.commit.change_id) : -1;
+    const wanted = this.wantedCommit();
+    const at = wanted ? commits.findIndex((c) => c.change_id === wanted) : -1;
     const next = at < 0 ? (by > 0 ? 0 : commits.length - 1) : at + by;
     this.selectCommit(next < 0 || next >= commits.length ? null : commits[next], cx);
   }
@@ -2199,7 +2223,7 @@ export default class Bunkai extends View {
     if (!commits.length) return div();
     const counts = new Map();
     for (const c of [...this.view.comments, ...(this.view.drafts?.comments ?? [])]) counts.set(c.anchor_change_id, (counts.get(c.anchor_change_id) ?? 0) + 1);
-    const selected = this.scope?.commit.change_id ?? this.scopeLoading ?? null;
+    const selected = this.wantedCommit();
     const at = selected ? commits.findIndex((c) => c.change_id === selected) : -1;
     const header = h_flex().h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
       .child(div().font_semibold().child(`Commits (${commits.length})`))
@@ -2305,6 +2329,7 @@ export default class Bunkai extends View {
   }
 
   renderDiff(t) {
+    if (this.scopeLoading) return this.message("Loading commit…", t);
     if (!this.files.length) return this.message("No files changed", t);
     const rows = this.currentRows();
     let drawer = null;
