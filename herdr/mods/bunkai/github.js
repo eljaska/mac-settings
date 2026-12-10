@@ -179,14 +179,19 @@ export function cleanupTask({ repo, pr, root, tipChange, background }) {
   return lines.join("\n");
 }
 
-// Whether a program can be run, asked once per load of the mod. A missing one throws or exits 127, depending on how
+// Whether a program can be run, asked once until forgetCommands. A missing one throws or exits 127, depending on how
 // the host reports it.
 const installed = new Map();
-export function hasCommand(name) {
-  if (!installed.has(name)) {
-    installed.set(name, exec(name, ["--version"], { cwd: home(), timeout: 10000 }).then((r) => r.code === 0, () => false));
+export function hasCommand(name, args = ["--version"], test = (result) => result.code === 0) {
+  const key = `${name} ${args.join(" ")}`;
+  if (!installed.has(key)) {
+    installed.set(key, exec(name, args, { cwd: home(), timeout: 10000 }).then(test, () => false));
   }
-  return installed.get(name);
+  return installed.get(key);
+}
+
+export function forgetCommands() {
+  installed.clear();
 }
 
 // One background cleanup per review at a time: the terminal's name says which review it's for.

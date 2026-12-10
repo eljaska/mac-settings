@@ -7,6 +7,7 @@ import {
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
 import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
 import { Settings, openSettings } from "./settings.js";
+import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
 import { reviewRows, threadsByFile, resolution, expandChange, CARD_INDENT, LINE_HEIGHT } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
@@ -327,7 +328,7 @@ export default class Bunkai extends View {
         if (this.githubOutdated()) this.refreshGithub(cx);
         if (!this.repos) this.repos = await kata.repos().catch(() => null);
       } catch (e) {
-        if (sameReview(this.current, target)) this.error = e.message;
+        if (sameReview(this.current, target)) this.fail(e, cx);
       }
       cx.notify();
     });
@@ -1482,7 +1483,7 @@ export default class Bunkai extends View {
         if (this.repo) await this.loadReviews(this.repo, cx);
         this.error = null;
       } catch (e) {
-        this.error = e.message;
+        this.fail(e, cx);
       }
       cx.notify();
     });
@@ -1511,7 +1512,7 @@ export default class Bunkai extends View {
       reviews.sort((a, b) => b.manifest.number - a.manifest.number);
       this.reviews.set(repo, reviews);
     } catch (e) {
-      this.error = e.message;
+      this.fail(e, cx);
     }
     cx.notify();
   }
@@ -1603,6 +1604,20 @@ export default class Bunkai extends View {
       .child(body);
   }
 
+  // A KataError with status 0 means the server didn't answer at all: offer to install or start it.
+  fail(e, cx) {
+    this.error = e.message;
+    this.offline = e?.status === 0;
+    if (!this.offline) return;
+    this.setup ??= new Setup();
+    this.setup.check(cx);
+  }
+
+  renderSetup(t, retry) {
+    const folders = [...panes().filter((p) => p.tab === this.tab && p.cwd).map((p) => p.cwd), spaceOfTab(this.tab)?.folder].filter(Boolean);
+    return this.setup.render(t, { message: this.error, folders, space: this.space, retry, settings: openSettings });
+  }
+
   message(text, t, action) {
     return v_flex().flex_1().items_center().justify_center().gap(10).p(20).text_color(t.muted)
       .child(div().child(text))
@@ -1627,7 +1642,9 @@ export default class Bunkai extends View {
       .child(div().font_semibold().child(this.repo ?? "Choose…"))
       .child(div().text_color(t.dim).child(this.choosingRepo ? "▴" : "▾"));
     let list;
-    if (this.error) {
+    if (this.error && this.offline) {
+      list = this.renderSetup(t, (cx) => this.openPicker(this.picking, cx));
+    } else if (this.error) {
       list = this.message(this.error, t, h_flex().gap(8)
         .child(button("picker-retry", "Retry", (cx) => this.openPicker(this.picking, cx), t))
         .child(button("picker-settings", "Server settings", () => openSettings(), t)));
@@ -1683,6 +1700,7 @@ export default class Bunkai extends View {
   }
 
   renderReview(t) {
+    if (this.error && !this.view && this.offline) return this.renderSetup(t, (cx) => this.load(cx));
     if (this.error && !this.view) {
       return this.message(this.error, t, h_flex().gap(8)
         .child(button("review-retry", "Retry", (cx) => this.load(cx), t))
