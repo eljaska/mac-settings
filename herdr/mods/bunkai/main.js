@@ -10,11 +10,10 @@ import { Settings, openSettings } from "./settings.js";
 import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
 import {
-  reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, COMPOSER, COMPOSER_TOP, LINE_HEIGHT, REVEAL_STEP,
-  SPLIT_CARD_INDENT,
+  reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_ACTIONS, CARD_INDENT, COMPOSER, COMPOSER_TOP, LINE_HEIGHT,
+  REVEAL_STEP, SPLIT_CARD_INDENT,
 } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
-import { threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, queueMessage, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
 import {
   FLAGS, FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors, onCommandEnter,
@@ -254,7 +253,8 @@ export default class Bunkai extends View {
     this.visibleStart = 0;
     this.drawer = null;
     this.composer = null;
-    this.reply = null;
+    this.replying = null;
+    this.replyInput = null;
     this.thread = null;
     this.shiftPressed = false;
     this.confirmDiscard = false;
@@ -1270,7 +1270,8 @@ export default class Bunkai extends View {
     if (row.kind === "file") this.toggleFile(row.file, cx);
     else if (row.kind === "line") this.clickUnified(row, cx);
     else if (row.kind === "split") this.clickSplit(row, cx);
-    else if (row.kind === "thread" || row.kind === "marker") this.openThread(row.thread, cx);
+    else if (row.kind === "thread") this.clickCard(row, key, cx);
+    else if (row.kind === "marker") this.openThread(row.thread, cx);
     else if (row.kind === "expand") this.revealLines(row.file, row.gap, row.dir, cx);
     else if (row.kind === "composer") this.clickComposer(row, key, cx);
     else if (row.kind === "fold") this.toggleTopComments(row.file, cx);
@@ -1329,17 +1330,29 @@ export default class Bunkai extends View {
     cx.notify();
   }
 
+  // Selecting a thread highlights its card, and opens a resolved one out of its marker.
   openThread(thread, cx) {
-    const id = thread.comment.comment_id;
-    this.drawer = "thread";
-    this.thread = id;
-    if (!thread.comment.draft && this.reply?.id !== id) {
-      const input = TextareaState.new({ placeholder: "Reply" });
-      onCommandEnter(input, (cx) => this.respond(id, "comment", cx));
-      this.reply = { id, input };
-    }
+    this.thread = thread.comment.comment_id;
     this.bump();
     cx.notify();
+  }
+
+  startReply(id, cx) {
+    const input = TextareaState.new({ placeholder: "Reply" });
+    onCommandEnter(input, (cx) => this.respond(id, "comment", cx));
+    this.thread = id;
+    this.replying = id;
+    this.replyInput = input;
+    this.focusSoon(input, cx);
+    this.bump();
+    cx.notify();
+  }
+
+  stopReply(cx) {
+    this.replying = null;
+    this.replyInput = null;
+    this.bump();
+    cx?.notify();
   }
 
   editDraft(comment, cx) {
@@ -1349,6 +1362,8 @@ export default class Bunkai extends View {
   closeDrawerState() {
     this.drawer = null;
     this.thread = null;
+    this.replying = null;
+    this.replyInput = null;
     if (this.composer?.editing) this.composer = null;
   }
 
@@ -1426,14 +1441,14 @@ export default class Bunkai extends View {
 
   // A reply, a resolution, or both: one draft response, published with the rest of the session.
   respond(commentId, action, cx) {
-    const reply = this.reply?.id === commentId ? this.reply : null;
-    const body = reply?.input.value().trim() ?? "";
+    const input = this.replying === commentId ? this.replyInput : null;
+    const body = input?.value().trim() ?? "";
     if (action === "comment" && !body) return;
     this.mutate(cx, async (target) => {
       const session = await this.sessionId(target);
       await kata.createResponse(target.repo, target.review, session, { in_reply_to: commentId, action, body: body || undefined });
     }, () => {
-      reply?.input.set_value("");
+      if (input && this.replyInput === input) this.stopReply(null);
     });
   }
 
@@ -1733,10 +1748,11 @@ export default class Bunkai extends View {
     if (this.rowsFor !== memo && this.view) {
       this.rowsFor = memo;
       const open = this.drawer === "compose" ? this.composer : null;
+      const replying = this.replying;
       const selection = open?.kind === "line" ? open : null;
       const composer = open ? { kind: open.kind, file: open.file, side: open.side, end: open.end, editing: open.editing } : null;
       this.rows = reviewRows(this.files, this.activeChanges(), this.threads, width, {
-        selection, composer, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
+        selection, composer, replying, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
         mode: this.viewMode, shows: (thread) => this.shows(thread),
       });
       this.rowIndex = new Map(this.rows.map((row, i) => [row.key, i]));
@@ -2327,11 +2343,6 @@ export default class Bunkai extends View {
     if (this.scopeLoading) return this.message("Loading commit…", t);
     if (!this.files.length) return this.message("No files changed", t);
     const rows = this.currentRows();
-    let drawer = null;
-    if (this.drawer === "thread") {
-      const thread = this.threads.all.find((x) => x.comment.comment_id === this.thread);
-      if (thread) drawer = threadDrawer(this, thread, t);
-    }
     const list = v_virtual_list("bunkai-diff", rows.length, rows.map((r) => r.height), (i) => rows[i].key, (range) => {
       this.visibleStart = range.start;
       return rows.slice(range.start, range.end).map((row) => this.safeRow(row, t));
@@ -2350,11 +2361,14 @@ export default class Bunkai extends View {
           this.pressX = event.local_position?.x ?? 0;
           this.pressY = event.local_position?.y ?? 0;
         })
+        // Esc backs out one step: the composer, then a reply, then the selected thread.
         .on_key_down((event, cx) => {
-          if (event.key === "escape" && this.drawer === "compose") {
-            this.cancelComposer(cx);
-            cx.stop_propagation();
-          }
+          if (event.key !== "escape") return;
+          if (this.drawer === "compose") this.cancelComposer(cx);
+          else if (this.replying) this.stopReply(cx);
+          else if (this.thread) this.closeDrawer(cx);
+          else return;
+          cx.stop_propagation();
         })
         // Rows of a virtual list don't ask for a redraw when hover changes; redraw when the pointer crosses into
         // another line's band, so the hover marker follows it. Only the visible rows rebuild.
@@ -2386,8 +2400,7 @@ export default class Bunkai extends View {
           }
         })
         .child(list)
-        .child(Scrollbar.vertical("bunkai-diff").viewport_from_layout().absolute().inset_0()))
-      .when(Boolean(drawer), (e) => e.child(drawer));
+        .child(Scrollbar.vertical("bunkai-diff").viewport_from_layout().absolute().inset_0()));
   }
 
   // An error thrown inside a virtual list's render blanks the whole list without a word; show it on the row instead.
@@ -2527,8 +2540,9 @@ export default class Bunkai extends View {
       .when(Boolean(mark), (e) => e.child(mark));
   }
 
-  // Where the composer's card is across the diff: the half its line is on, else past the line numbers.
-  composerBox(row) {
+  // Where a card's content is across the diff (a thread's or the composer's): the half its line is on, else past the
+  // line numbers.
+  cardBox(row) {
     const width = this.diffWidth || 0;
     const left = row.half === "right" ? width / 2 : 0;
     const right = row.half === "left" ? width / 2 : width;
@@ -2542,7 +2556,7 @@ export default class Bunkai extends View {
     const rowTop = (this.rowTops?.[index] ?? 0) - (this.scroll.offset()?.y ?? 0);
     const y = (this.pressY ?? 0) - rowTop - COMPOSER_TOP;
     const x = this.pressX ?? 0;
-    const { right } = this.composerBox(row);
+    const { right } = this.cardBox(row);
     if (y >= 0 && y < COMPOSER.header) {
       for (const [i, { flag }] of FLAGS.entries()) {
         const end = right - (FLAGS.length - 1 - i) * (COMPOSER.flag + COMPOSER.gap);
@@ -2556,6 +2570,64 @@ export default class Bunkai extends View {
       if (x >= right - 2 * COMPOSER.button - COMPOSER.gap && x < right - COMPOSER.button - COMPOSER.gap) return "cancel";
     }
     return null;
+  }
+
+  // A thread card's actions, left to right as its footer draws them: [id, label].
+  cardActions(row) {
+    const { comment, responses } = row.thread;
+    const open = resolution(row.thread) === "open";
+    if (row.replying) {
+      const resolve = open ? ["reply-resolve", "Reply & resolve"] : ["reply-reopen", "Reply & reopen"];
+      return [["cancel-reply", "Cancel"], resolve, ["send-reply", "Reply"]];
+    }
+    if (comment.draft) return [["edit", "Edit"], ["delete", "Delete"]];
+    const actions = [["reply", "Reply"], ...(open ? [["resolve", "Resolve"], ["wontfix", "Won't fix"]] : [["reopen", "Reopen"]])];
+    if (responses.some((r) => r.draft)) actions.push(["delete-reply", "Delete reply"]);
+    return actions;
+  }
+
+  // Which of a card's actions a press landed on, from where its footer sits: the bottom of the card.
+  cardHit(row, key) {
+    const index = this.rowIndex.get(key);
+    const rowTop = (this.rowTops?.[index] ?? 0) - (this.scroll.offset()?.y ?? 0);
+    const bottom = rowTop + row.height - COMPOSER_TOP;
+    const y = this.pressY ?? 0;
+    if (y < bottom - CARD_ACTIONS.height || y >= bottom) return null;
+    const x = (this.pressX ?? 0) - this.cardBox(row).left;
+    const step = CARD_ACTIONS.width + CARD_ACTIONS.gap;
+    const at = Math.floor(x / step);
+    if (x < 0 || x - at * step >= CARD_ACTIONS.width) return null;
+    return this.cardActions(row)[at]?.[0] ?? null;
+  }
+
+  // A press on a card: one of its actions, or anywhere else to select the thread.
+  clickCard(row, key, cx) {
+    const thread = row.thread;
+    const id = thread.comment.comment_id;
+    switch (this.cardHit(row, key)) {
+      case "edit":
+        return this.editDraft(thread.comment, cx);
+      case "delete":
+        return this.deleteDraft(thread.comment, cx);
+      case "delete-reply":
+        return this.deleteDraft(thread.responses.filter((r) => r.draft).pop(), cx);
+      case "reply":
+        return this.startReply(id, cx);
+      case "resolve":
+      case "reply-resolve":
+        return this.respond(id, "resolve", cx);
+      case "wontfix":
+        return this.respond(id, "wont-fix", cx);
+      case "reopen":
+      case "reply-reopen":
+        return this.respond(id, "unresolve", cx);
+      case "send-reply":
+        return this.respond(id, "comment", cx);
+      case "cancel-reply":
+        return this.stopReply(cx);
+      default:
+        return this.openThread(thread, cx);
+    }
   }
 
   clickComposer(row, key, cx) {
@@ -2637,10 +2709,24 @@ export default class Bunkai extends View {
         .when(first && state !== "open", (e) => e.child(chip(state === "resolved" ? "Resolved" : "Won't fix", t.ansi2, t))))
       .when(Boolean(item.body), (e) => e.child(div().text_size(12).child(item.body)));
     const under = this.underlay(row, t);
+    // The footer's pills keep the sizes cardHit expects; a reply's text area sits above them.
+    const actions = this.cardActions(row);
+    const pill = ([id, label], i) => {
+      const primary = row.replying && i === actions.length - 1;
+      return div().w(CARD_ACTIONS.width).h(CARD_ACTIONS.height).flex_none().flex().items_center().justify_center().rounded(5)
+        .text_size(11).when(primary, (e) => e.bg(t.solid).text_color(t.solid_foreground))
+        .when(!primary, (e) => e.border_1().border_color(t.border).text_color(id === "delete" || id === "delete-reply" ? t.ansi1 : t.muted))
+        .child(label);
+    };
     const card = v_flex().size_full().overflow_hidden().gap(4).px(8).py(6).rounded(6).bg(t.surface).border_1()
       .border_color(selected ? t.accent : row.match ? t.ansi3 : t.border).font_family(settings().ui_font ?? "Geist").text_size(12)
       .child(entry(comment, true))
-      .children(responses.map((r) => entry(r, false)));
+      .children(responses.map((r) => entry(r, false)))
+      .child(div().flex_1())
+      .when(Boolean(row.replying && this.replyInput), (e) => e.child(div().h(CARD_ACTIONS.reply).flex_none().rounded(6).border_1()
+        .border_color(t.border).bg(t.background).px(8).py(6).text_size(13).text_color(t.foreground)
+        .child(Textarea.new(this.replyInput).size_full())))
+      .child(h_flex().h(CARD_ACTIONS.height).flex_none().gap(CARD_ACTIONS.gap).items_center().children(actions.map(pill)));
     if (row.half) {
       // Exactly half each: with flex_1, the card's padding would widen its half and move the divider.
       const slot = (mine, divider) => div().relative().w_1_2().flex_none().min_w(0).h_full()

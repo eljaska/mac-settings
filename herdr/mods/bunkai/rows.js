@@ -17,6 +17,9 @@ export const SPLIT_CARD_INDENT = 72;
 export const COMPOSER = { pad: 3, inset: 8, gap: 6, header: 20, text: 96, footer: 26, button: 76, flag: 78 };
 export const COMPOSER_TOP = COMPOSER.pad + 1 + (COMPOSER.inset - 2);
 export const COMPOSER_HEIGHT = 2 * COMPOSER_TOP + COMPOSER.header + COMPOSER.gap + COMPOSER.text + COMPOSER.gap + COMPOSER.footer;
+// A thread card's actions sit in a footer of fixed-width pills along its bottom edge, matched to presses by position
+// (cardHit) like the composer's; replying adds a text area above them.
+export const CARD_ACTIONS = { height: 22, width: 92, gap: 6, reply: 64, slack: 8 };
 
 const raw = (content) => (content ?? "").replace(/\r?\n$/, "");
 
@@ -102,10 +105,12 @@ export function resolution(thread) {
 }
 
 // A thread card's drawn height, estimated from its text so the virtual list can place it.
-function cardHeight(thread, width, indent = CARD_INDENT) {
+function cardHeight(thread, width, indent = CARD_INDENT, replying = false) {
   const columns = Math.max(20, Math.floor((width - indent - 40) / CHAR_WIDTH));
   const entries = [thread.comment, ...thread.responses];
-  return entries.reduce((height, entry) => height + 22 + (entry.body ? wrappedLines(entry.body, columns) * TEXT_LINE : 0), 30);
+  const text = entries.reduce((height, entry) => height + 22 + (entry.body ? wrappedLines(entry.body, columns) * TEXT_LINE : 0), 30);
+  // The text is estimated, so the footer gets room to spare rather than reaching the card's border.
+  return text + CARD_ACTIONS.gap + CARD_ACTIONS.height + CARD_ACTIONS.slack + (replying ? CARD_ACTIONS.reply + CARD_ACTIONS.gap : 0);
 }
 
 // Where a comment draws in the diff shown, keyed "tip:<n>" / "base:<n>"; null when it can't be placed.
@@ -278,16 +283,18 @@ export function reviewRows(files, changes, threads, width, ui) {
         return;
       }
       const resolved = resolution(t) !== "open";
-      // A resolved thread stays a marker even while open in the drawer, so its history shows once.
-      if (inline && resolved) {
+      // A resolved thread is a one-line marker until it's selected, when it opens into a card.
+      const replying = ui.replying === id;
+      if (inline && resolved && ui.thread !== id) {
         rows.push({ key: `marker:${id}`, kind: "marker", file: path, thread: t, selected: ui.thread === id, under, height: MARKER_HEIGHT });
       } else if (under?.split) {
         // Side by side, a card sits in the half its comment was written on, as in kata's web view.
         const half = t.comment.side === "base" ? "left" : "right";
-        rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, half,
-          height: cardHeight(t, width / 2, SPLIT_CARD_INDENT) });
+        rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, half, replying,
+          height: cardHeight(t, width / 2, SPLIT_CARD_INDENT, replying) });
       } else {
-        rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, height: cardHeight(t, width) });
+        rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, replying,
+          height: cardHeight(t, width, CARD_INDENT, replying) });
       }
     };
     // The comments above the diff fold to one line once every one of them is resolved.
