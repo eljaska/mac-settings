@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, TextView, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, Textarea, TextView, InputState, Input } from "gpui-base";
 import {
   props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, shared, setShared, openOverlay, closeOverlay,
   window, nextCommand,
@@ -9,11 +9,14 @@ import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
 import { Settings, openSettings } from "./settings.js";
 import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
-import { reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, LINE_HEIGHT, REVEAL_STEP, SPLIT_CARD_INDENT } from "./rows.js";
+import {
+  reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_INDENT, COMPOSER, COMPOSER_TOP, LINE_HEIGHT, REVEAL_STEP,
+  SPLIT_CARD_INDENT,
+} from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
-import { composerDrawer, threadDrawer } from "./drawer.js";
+import { threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, queueMessage, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
-import { FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors } from "./ui.js";
+import { FLAGS, FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors } from "./ui.js";
 import {
   checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, hasCommand, mergeBlocker,
   mergePullRequest, removeTerminal, startCleanupAgent, syncProblem,
@@ -1267,6 +1270,7 @@ export default class Bunkai extends View {
     else if (row.kind === "split") this.clickSplit(row, cx);
     else if (row.kind === "thread" || row.kind === "marker") this.openThread(row.thread, cx);
     else if (row.kind === "expand") this.revealLines(row.file, row.gap, row.dir, cx);
+    else if (row.kind === "composer") this.clickComposer(row, key, cx);
     else if (row.kind === "fold") this.toggleTopComments(row.file, cx);
   }
 
@@ -1727,12 +1731,21 @@ export default class Bunkai extends View {
     const memo = `${this.uiVersion}|${Math.round(width / 40)}`;
     if (this.rowsFor !== memo && this.view) {
       this.rowsFor = memo;
-      const selection = this.drawer === "compose" && this.composer?.kind === "line" ? this.composer : null;
+      const open = this.drawer === "compose" ? this.composer : null;
+      const selection = open?.kind === "line" ? open : null;
+      const composer = open ? { kind: open.kind, file: open.file, side: open.side, end: open.end, editing: open.editing } : null;
       this.rows = reviewRows(this.files, this.activeChanges(), this.threads, width, {
-        selection, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
+        selection, composer, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
         mode: this.viewMode, shows: (thread) => this.shows(thread),
       });
       this.rowIndex = new Map(this.rows.map((row, i) => [row.key, i]));
+      // Each row's top within the list, for working out where in a row a press landed (composerHit).
+      let top = 0;
+      this.rowTops = this.rows.map((row) => {
+        const at = top;
+        top += row.height;
+        return at;
+      });
       this.widestLine = this.rows.reduce((most, row) => Math.max(most, piecesText(row.pieces).length,
         piecesText(row.left?.pieces).length, piecesText(row.right?.pieces).length), 0);
       const current = this.matches[this.matchAt]?.key;
@@ -2314,8 +2327,7 @@ export default class Bunkai extends View {
     if (!this.files.length) return this.message("No files changed", t);
     const rows = this.currentRows();
     let drawer = null;
-    if (this.drawer === "compose" && this.composer) drawer = composerDrawer(this, t);
-    else if (this.drawer === "thread") {
+    if (this.drawer === "thread") {
       const thread = this.threads.all.find((x) => x.comment.comment_id === this.thread);
       if (thread) drawer = threadDrawer(this, thread, t);
     }
@@ -2335,6 +2347,13 @@ export default class Bunkai extends View {
         .on_mouse_down("left", (event) => {
           this.shiftPressed = Boolean(event.modifiers?.shift);
           this.pressX = event.local_position?.x ?? 0;
+          this.pressY = event.local_position?.y ?? 0;
+        })
+        .on_key_down((event, cx) => {
+          if (event.key === "escape" && this.drawer === "compose") {
+            this.cancelComposer(cx);
+            cx.stop_propagation();
+          }
         })
         // Rows of a virtual list don't ask for a redraw when hover changes; redraw when the pointer crosses into
         // another line's band, so the hover marker follows it. Only the visible rows rebuild.
@@ -2398,6 +2417,8 @@ export default class Bunkai extends View {
         return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.dim)
           .when(row.split, (e) => e.child(this.splitDivider(t)))
           .child(div().relative().child(row.text));
+      case "composer":
+        return this.composerRow(row, t);
       case "expand":
         return div().relative().w_full().h(row.height).flex_none().px(12).flex().items_center().bg(t.surface).text_color(t.accent).text_size(11)
           .cursor_pointer().hover((s) => s.bg(t.hover)).font_family(settings().ui_font ?? "Geist")
@@ -2501,6 +2522,89 @@ export default class Bunkai extends View {
       .child(div().w(10).flex_none().text_color(half.origin === "added" ? diffColors(t).add : diffColors(t).remove).child(marker))
       .child(this.code(half.pieces, half.origin, t))
       .when(Boolean(mark), (e) => e.child(mark));
+  }
+
+  // Where the composer's card is across the diff: the half its line is on, else past the line numbers.
+  composerBox(row) {
+    const width = this.diffWidth || 0;
+    const left = row.half === "right" ? width / 2 : 0;
+    const right = row.half === "left" ? width / 2 : width;
+    return { left: left + (row.half ? SPLIT_CARD_INDENT : CARD_INDENT) + 1 + COMPOSER.inset, right: right - 12 - 1 - COMPOSER.inset };
+  }
+
+  // What a press in the composer's row landed on, from the press position and the parts' fixed sizes:
+  // "flag:<flag>", "cancel", "save", or null (the text area takes its own clicks).
+  composerHit(row, key) {
+    const index = this.rowIndex.get(key);
+    const rowTop = (this.rowTops?.[index] ?? 0) - (this.scroll.offset()?.y ?? 0);
+    const y = (this.pressY ?? 0) - rowTop - COMPOSER_TOP;
+    const x = this.pressX ?? 0;
+    const { right } = this.composerBox(row);
+    if (y >= 0 && y < COMPOSER.header) {
+      for (const [i, { flag }] of FLAGS.entries()) {
+        const end = right - (FLAGS.length - 1 - i) * (COMPOSER.flag + COMPOSER.gap);
+        if (x >= end - COMPOSER.flag && x < end) return `flag:${flag}`;
+      }
+      return null;
+    }
+    const footer = COMPOSER.header + COMPOSER.gap + COMPOSER.text + COMPOSER.gap;
+    if (y >= footer && y < footer + COMPOSER.footer) {
+      if (x >= right - COMPOSER.button && x < right) return "save";
+      if (x >= right - 2 * COMPOSER.button - COMPOSER.gap && x < right - COMPOSER.button - COMPOSER.gap) return "cancel";
+    }
+    return null;
+  }
+
+  clickComposer(row, key, cx) {
+    const hit = this.composerHit(row, key);
+    if (!hit || !this.composer) return;
+    if (hit === "save") this.saveComposer(cx);
+    else if (hit === "cancel") this.cancelComposer(cx);
+    else {
+      this.composer.flag = hit.slice("flag:".length);
+      this.bump();
+      cx.notify();
+    }
+  }
+
+  // The composer in the diff, under the line it's on (or in place of the draft it edits). Its parts keep the sizes
+  // composerHit expects; the text area is a real one and takes typing and clicks itself.
+  composerRow(row, t) {
+    const open = this.composer;
+    if (!open) return div().w_full().h(row.height).flex_none();
+    let lines = "File comment";
+    if (open.kind !== "file") lines = open.start === open.end ? `Line ${open.start}` : `Lines ${open.start}–${open.end}`;
+    const flag = ({ flag, label, color }) => {
+      const on = open.flag === flag;
+      return div().w(COMPOSER.flag).h(COMPOSER.header).flex_none().flex().items_center().justify_center().rounded(4).border_1()
+        .border_color(t[color]).text_size(11).text_color(on ? t.background : t[color]).when(on, (e) => e.bg(t[color])).child(label);
+    };
+    const pill = (text, primary) => div().w(COMPOSER.button).h(COMPOSER.footer).flex_none().flex().items_center().justify_center()
+      .rounded(6).text_size(12)
+      .when(primary, (e) => e.bg(t.solid).text_color(t.solid_foreground))
+      .when(!primary, (e) => e.border_1().border_color(t.border).text_color(t.foreground))
+      .child(text);
+    const card = v_flex().size_full().px(COMPOSER.inset).py(COMPOSER.inset - 2).gap(COMPOSER.gap).rounded(6).bg(t.surface).border_1()
+      .border_color(t.accent).font_family(settings().ui_font ?? "Geist").text_size(12)
+      .child(h_flex().h(COMPOSER.header).flex_none().gap(COMPOSER.gap).items_center()
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child(`${open.editing ? "Edit draft" : "New comment"} · ${lines}`))
+        .children(FLAGS.map(flag)))
+      .child(div().h(COMPOSER.text).flex_none().rounded(6).border_1().border_color(t.border).bg(t.background).px(8).py(6)
+        .text_size(13).text_color(t.foreground).child(Textarea.new(open.input).size_full()))
+      .child(h_flex().h(COMPOSER.footer).flex_none().gap(COMPOSER.gap).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(open.error ? t.ansi1 : t.dim)
+          .child(open.error ?? "⌘↩ saves a draft · Esc cancels"))
+        .child(pill("Cancel", false))
+        .child(pill(open.editing ? "Save" : "Add draft", true)));
+    if (row.half) {
+      const slot = (mine, divider) => div().relative().w_1_2().flex_none().min_w(0).h_full()
+        .when(divider, (e) => e.border_l(1).border_color(t.border))
+        .when(mine, (e) => e.pl(SPLIT_CARD_INDENT).pr(12).py(COMPOSER.pad).child(card));
+      return h_flex().relative().w_full().h(row.height).flex_none()
+        .child(slot(row.half === "left", false))
+        .child(slot(row.half === "right", true));
+    }
+    return div().relative().w_full().h(row.height).flex_none().pl(CARD_INDENT).pr(12).py(COMPOSER.pad).child(card);
   }
 
   // The line between the halves, for a row that spans both so the divider runs unbroken down a side-by-side diff.

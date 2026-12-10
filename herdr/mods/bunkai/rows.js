@@ -11,6 +11,12 @@ const CHAR_WIDTH = 7;
 export const CARD_INDENT = 88;
 // A card in one half of the split view starts past that half's line numbers.
 export const SPLIT_CARD_INDENT = 72;
+// The comment composer drawn in the diff. Its parts have fixed sizes so a click can be matched to them by position
+// (composerHit): rows of the virtual list can't hold handlers.
+// Row padding, then the card's 1px border and its padding (inset - 2), around header, text and footer.
+export const COMPOSER = { pad: 3, inset: 8, gap: 6, header: 20, text: 96, footer: 26, button: 76, flag: 78 };
+export const COMPOSER_TOP = COMPOSER.pad + 1 + (COMPOSER.inset - 2);
+export const COMPOSER_HEIGHT = 2 * COMPOSER_TOP + COMPOSER.header + COMPOSER.gap + COMPOSER.text + COMPOSER.gap + COMPOSER.footer;
 
 const raw = (content) => (content ?? "").replace(/\r?\n$/, "");
 
@@ -262,9 +268,15 @@ export function reviewRows(files, changes, threads, width, ui) {
     rows.push({ key: `file:${path}`, kind: "file", file: path, info: file, collapsed, height: HEADER_HEIGHT });
     if (collapsed) continue;
     const placed = new Set();
+    const composer = ui.composer?.file === path ? ui.composer : null;
+    const composerRow = (half = null) => rows.push({ key: "composer", kind: "composer", file: path, half, height: COMPOSER_HEIGHT });
     const thread = (t, note, inline, under = null) => {
       const id = t.comment.comment_id;
       placed.add(id);
+      if (composer?.editing === id) {
+        composerRow(under?.split ? (t.comment.side === "base" ? "left" : "right") : null);
+        return;
+      }
       const resolved = resolution(t) !== "open";
       // A resolved thread stays a marker even while open in the drawer, so its history shows once.
       if (inline && resolved) {
@@ -291,6 +303,10 @@ export function reviewRows(files, changes, threads, width, ui) {
     } else {
       for (const [t, note] of top) thread(t, note, true);
     }
+    if (composer?.kind === "file" && !composer.editing) composerRow();
+    // A new line comment opens under the last line it covers, after the threads already there.
+    const composesAt = (side, number) => Boolean(composer && composer.kind === "line" && !composer.editing
+      && composer.side === side && number != null && number === composer.end);
     const change = changes.get(path);
     if (commentsOnly) {
       // Inline threads in line order, without the code around them.
@@ -358,6 +374,7 @@ export function reviewRows(files, changes, threads, width, ui) {
           for (const t of [...threadsAt("tip", line.tip_line), ...(line.origin !== "added" ? threadsAt("base", line.base_line) : [])]) {
             thread(t, null, true, { origin: line.origin });
           }
+          if (composesAt(side, side === "base" ? line.base_line : line.tip_line)) composerRow();
         }
         continue;
       }
@@ -375,6 +392,8 @@ export function reviewRows(files, changes, threads, width, ui) {
         const here = [...(rightHalf ? threadsAt("tip", rightHalf.number) : []), ...(leftHalf ? threadsAt("base", leftHalf.number) : [])];
         const under = { split: true, left: leftHalf?.origin ?? null, right: rightHalf?.origin ?? null };
         for (const t of new Set(here)) thread(t, null, true, under);
+        if (composesAt("base", leftHalf?.number)) composerRow("left");
+        else if (composesAt("tip", rightHalf?.number)) composerRow("right");
       };
       while (index < lines.length) {
         if (lines[index].origin === "context") {
