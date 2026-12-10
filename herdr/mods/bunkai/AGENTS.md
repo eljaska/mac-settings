@@ -19,6 +19,13 @@ isn't on `PATH`.
   - With a primary review already, run `bunkai open <repo>/<number>`,
     then ask the person in your reply whether to make it your primary
     review, and run `bunkai assign …` only if they agree.
+- **Messages from the review pane:** while you have a primary review,
+  keep `bunkai wait` running in the background (in Claude Code, a Bash
+  call with `run_in_background`). It ends when the pane has something
+  for you, such as comments the person published or a request to tidy
+  up after a merge, and prints them as `messages`. Act on them, then
+  start `bunkai wait` again. `bunkai` also prints any messages that
+  arrived while nothing was waiting.
 - Use only `<repo>/<number>` values that `list_reviews`, `create_review`
   or `bunkai` gave you. Never select tabs or focus panes yourself:
   what the person is looking at is theirs.

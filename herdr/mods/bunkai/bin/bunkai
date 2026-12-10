@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """What kata reviews the calling agent works on, inside Herdr.
 
-  bunkai                      this agent's space, primary review and the reviews open in its space
+  bunkai                      this agent's space, primary review, the reviews open in its space and any messages
+                              the review panes left for it (each is shown once)
   bunkai open <repo>/<n>      open that review's tab in this space, without moving the person's view
   bunkai assign <repo>/<n>    make it this agent's primary review: an empty review pane in this agent's tab takes
                               it, else this agent moves into its tab (opened if needed); the person's view follows
                               only if they were looking at this agent's tab
   bunkai unassign             mark this agent as working on no review
+  bunkai wait [seconds]       wait for messages from the review panes, print them and exit; run it in the
+                              background so a message wakes the agent (no limit unless seconds is given)
 
 Prints JSON. The agent is $HC_TERMINAL_ID; Herdr sets it in every terminal it starts.
 """
@@ -15,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +28,9 @@ LABEL = "bunkai.review"
 UNASSIGNED = "unassigned"
 APP_HOME = os.environ.get("HERDR_APP_HOME") or os.path.expanduser("~/.config/herdr-app")
 STATE = os.path.join(APP_HOME, "data", "bunkai", "state.json")
+# One folder per agent, one file per message: the pane only adds files and this only removes them, so neither
+# can lose the other's write. .listening holds the pid of a bunkai wait that's waiting for them.
+INBOX = os.path.join(APP_HOME, "data", "bunkai", "inbox")
 
 
 def fail(message):
@@ -164,6 +171,51 @@ def move_into(terminal, space, tab):
     return True
 
 
+def take_messages(terminal):
+    folder = os.path.join(INBOX, terminal)
+    try:
+        names = sorted(name for name in os.listdir(folder) if name.endswith(".json"))
+    except FileNotFoundError:
+        return []
+    messages = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with open(path) as f:
+                messages.append(json.load(f))
+        except (OSError, ValueError):
+            pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return messages
+
+
+def wait(terminal, seconds):
+    folder = os.path.join(INBOX, terminal)
+    os.makedirs(folder, exist_ok=True)
+    marker = os.path.join(folder, ".listening")
+    with open(marker, "w") as f:
+        f.write(str(os.getpid()))
+    # A background task is ended with SIGTERM; exiting through finally removes the marker.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        deadline = time.time() + seconds if seconds else None
+        while True:
+            messages = take_messages(terminal)
+            if messages or (deadline and time.time() >= deadline):
+                return messages
+            time.sleep(1)
+    finally:
+        try:
+            with open(marker) as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.remove(marker)
+        except OSError:
+            pass
+
+
 def summary(terminal, space, primary):
     status = primary if primary and primary != UNASSIGNED else None
     return {"terminal": terminal, "space": space, "primary": status, "open": sorted(open_reviews(space))}
@@ -173,7 +225,10 @@ def main(argv):
     terminal, space, _tab, primary = me()
     command = argv[0] if argv else None
     if command is None:
-        print(json.dumps(summary(terminal, space, primary), indent=2))
+        print(json.dumps({**summary(terminal, space, primary), "messages": take_messages(terminal)}, indent=2))
+    elif command == "wait" and len(argv) <= 2:
+        seconds = int(argv[1]) if len(argv) == 2 and argv[1].isdigit() else None
+        print(json.dumps({"messages": wait(terminal, seconds)}, indent=2))
     elif command == "open" and len(argv) == 2:
         open_review(space, argv[1])
         print(json.dumps(summary(terminal, space, primary), indent=2))

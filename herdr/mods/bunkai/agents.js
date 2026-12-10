@@ -1,4 +1,5 @@
-import { agents, terminals, panes, hc, run } from "herdr";
+import { agents, terminals, panes, hc, run, appHome, exec, writeTextFile } from "herdr";
+import * as fs from "fs/promises";
 
 // An agent's primary review is its terminal's bunkai.review label: "<repo>/<number>", or "unassigned" (set by
 // Unassign) or no label at all. A review pane pulls the agents labelled with its review into its tab, and labels
@@ -46,14 +47,22 @@ export async function moveAgent(cx, address, space, tab) {
   if (keep.code !== 0) throw new Error((keep.stderr || keep.stdout).trim() || `Couldn't keep ${address}`);
 }
 
-// Whether the person has text in the agent's prompt, so typing a note there would mix with it. Claude Code's input
-// box is the last "❯" line on screen (earlier ones are the transcript); its empty-state hint starts with 'Try "'.
-// Agents without that prompt read as empty.
-export async function promptHasText(address) {
-  const screen = await hc(["read", address, "--lines", "15"]);
-  if (screen.code !== 0) return false;
-  const lines = screen.stdout.split("\n").filter((line) => /^\s*❯/.test(line));
-  if (!lines.length) return false;
-  const text = lines[lines.length - 1].replace(/^\s*❯/, "").trim();
-  return Boolean(text) && !text.startsWith('Try "');
+// Messages for an agent are files in its inbox folder, read and removed by bin/bunkai (bunkai, bunkai wait): the
+// pane never types into an agent's prompt, which is the person's.
+const inbox = (address) => `${appHome()}/data/bunkai/inbox/${address}`;
+
+export async function queueMessage(address, message) {
+  const folder = inbox(address);
+  await fs.mkdir(folder, { recursive: true });
+  const name = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  // expected null: create the file, never replace one.
+  await writeTextFile(`${folder}/${name}.json`, `${JSON.stringify(message)}\n`, null);
+}
+
+// Whether a bunkai wait of this agent's is running, so a message reaches it now rather than on its next bunkai.
+export async function isListening(address) {
+  const pid = (await fs.readFile(`${inbox(address)}/.listening`, "utf8").catch(() => "")).trim();
+  if (!/^\d+$/.test(pid)) return false;
+  const alive = await exec("kill", ["-0", pid]).catch(() => null);
+  return alive?.code === 0;
 }
