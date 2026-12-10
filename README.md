@@ -21,3 +21,5 @@ link them and reload a mod in Herdr whenever one of its files is saved.
   When it can't reach kata, the pane offers to install jj and kata (from
   [martint/kata](https://github.com/martint/kata)) and to start `kata serve`
   for the current repo, each in a terminal tab.
+  Agents learn how to work beside a review from its `AGENTS.md`;
+  `claude/CLAUDE.md` imports it with `@~/.config/herdr-app/mods/bunkai/AGENTS.md`.
