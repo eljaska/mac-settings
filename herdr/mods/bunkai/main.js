@@ -133,6 +133,11 @@ export default class Bunkai extends View {
     this.choosingRepo = false;
     this.showArchived = false;
     this.openHere = new Map();
+    this.importInput = InputState.new({ placeholder: "Paste a pull request link" });
+    this.importInput.on("submit", (_e, cx) => this.importPr(cx));
+    this.importing = false;
+    this.importError = null;
+    this.githubStatus = null;
     this.moving = new Set();
     this.showOtherAgents = false;
     this.tellAgents = true;
@@ -1477,6 +1482,10 @@ export default class Bunkai extends View {
     this.picking = purpose;
     this.choosingRepo = false;
     cx.spawn(async (cx) => {
+      this.githubStatus = await kata.githubStatus().catch(() => null);
+      cx.notify();
+    });
+    cx.spawn(async (cx) => {
       try {
         const [repos, { state }] = await Promise.all([this.repos ? this.repos : kata.repos(), readState()]);
         this.repos = repos;
@@ -1546,6 +1555,28 @@ export default class Bunkai extends View {
       cx.notify();
     });
     this.load(cx);
+  }
+
+  // Kata fetches the PR into the workspace whose remote matches and makes (or refreshes) its review, then it opens.
+  importPr(cx) {
+    const url = this.importInput.value().trim();
+    if (!url || this.importing) return;
+    this.importing = true;
+    this.importError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const { repo_name: repo, review } = await kata.importGithubPr(url);
+        this.importInput.set_value("");
+        this.repo = repo;
+        this.reviews.delete(repo);
+        this.choose(repo, review.number, cx);
+      } catch (e) {
+        this.importError = e.message;
+      }
+      this.importing = false;
+      cx.notify();
+    });
   }
 
   back(cx) {
@@ -1648,6 +1679,16 @@ export default class Bunkai extends View {
       .child(div().text_color(t.dim).child("Repository"))
       .child(div().font_semibold().child(this.repo ?? "Choose…"))
       .child(div().text_color(t.dim).child(this.choosingRepo ? "▴" : "▾"));
+    const status = this.githubStatus;
+    const importRow = !status ? null : !status.connected
+      ? h_flex().h(30).flex_none().px(14).items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
+        .child(`Importing GitHub PRs needs gh: ${status.error ?? "not signed in"}`)
+      : v_flex().flex_none().px(14).py(6).gap(4).border_b(1).border_color(t.border)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_none().text_color(t.dim).child("GitHub PR"))
+          .child(div().flex_1().min_w(0).h(28).child(Input.new(this.importInput).h_full().text_size(12)))
+          .child(button("picker-import", this.importing ? "Importing…" : "Import", (cx) => this.importPr(cx), t, true)))
+        .when(Boolean(this.importError), (e) => e.child(div().text_size(11).text_color(t.ansi1).child(this.importError)));
     let list;
     if (this.error && this.offline) {
       list = this.renderSetup(t, (cx) => this.openPicker(this.picking, cx));
@@ -1693,6 +1734,7 @@ export default class Bunkai extends View {
     }
     return v_flex().flex_1().min_h(0)
       .child(header)
+      .when(Boolean(importRow), (e) => e.child(importRow))
       .child(repoRow)
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("picker-list").absolute().inset_0().overflow_y_scroll().children(Array.isArray(list) ? list : [list]))
