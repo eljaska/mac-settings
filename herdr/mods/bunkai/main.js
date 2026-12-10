@@ -222,6 +222,7 @@ export default class Bunkai extends View {
 
   resetReview() {
     this.view = null;
+    this.drift = null;
     this.scrollX = 0;
     this.expanded = new Map();
     this.changes = new Map();
@@ -1354,15 +1355,30 @@ export default class Bunkai extends View {
     });
   }
 
-  publish(cx) {
+  // A review imported from GitHub publishes to its PR as well, as a review with this event (COMMENT, APPROVE or
+  // REQUEST_CHANGES). reimport answers "PR changed on GitHub": fetch the PR's new head first, then publish.
+  publish(cx, { event = "COMMENT", body = null, reimport = false } = {}) {
+    const pr = this.view?.manifest.github_pr ?? null;
     const session = this.view?.drafts?.session;
-    if (!session) return;
+    if (!session && !pr) return;
     const published = publishedSummary(this.view.drafts);
     // Resolutions alone give an agent nothing to address, so they don't interrupt it.
     const tell = this.tellAgents && published ? this.agentsOnReview() : [];
     this.told = null;
+    this.drift = null;
     this.mutate(cx, async (target, cx) => {
-      await kata.publishSession(target.repo, target.review, session.session_id);
+      if (pr) {
+        if (reimport) await kata.importGithubPr(pr.html_url);
+        try {
+          await kata.publishToGithub(target.repo, target.review, await this.sessionId(target), event, body);
+        } catch (e) {
+          if (e.kind !== "head_drift") throw e;
+          this.drift = { event, body, message: e.message };
+          return;
+        }
+      } else {
+        await kata.publishSession(target.repo, target.review, session.session_id);
+      }
       await this.tellAgentsAbout(target, published, tell, cx);
     }, () => {
       this.confirmDiscard = false;
@@ -1780,7 +1796,12 @@ export default class Bunkai extends View {
           this.tellAgents = !this.tellAgents;
           cx.notify();
         }, t))
-        .child(button("review-publish", `Publish ${drafts}`, (cx) => this.publish(cx), t, true)));
+        .child(button("review-publish", m.github_pr ? `Publish ${drafts} to GitHub` : `Publish ${drafts}`,
+          (cx) => this.publish(cx), t, true)))
+      .when(Boolean(this.drift), (e) => e
+        .child(div().max_w(260).truncate().text_size(11).text_color(t.ansi1).child("PR changed on GitHub since it was imported"))
+        .child(button("review-reimport", "Re-import and publish",
+          (cx) => this.publish(cx, { ...this.drift, reimport: true }), t, true)));
     const summary = this.renderSummary(m, t);
     const content = view.diff_unavailable
       ? this.message("This review's commits are no longer in the repo, so there's no diff to show.", t)
