@@ -113,7 +113,8 @@ function placement(comment, endpoints) {
     const change = side === "tip" ? endpoints.tipChange : endpoints.baseChange;
     if (comment.anchor_commit_id !== commit && comment.anchor_change_id !== change) return null;
   }
-  return `${side}:${(moved ? comment.anchor.new_lines : comment.lines).end}`;
+  // moved and drifted lines count in the review's whole diff; a commit's own diff uses the lines it was written on.
+  return `${side}:${(moved && !endpoints.scoped ? comment.anchor.new_lines : comment.lines).end}`;
 }
 
 // The whole file as one hunk: the diff's own lines where it has hunks, the tip's text as context between them.
@@ -258,8 +259,10 @@ export function reviewRows(files, changes, threads, width, ui) {
     const collapsed = ui.collapsed.has(path);
     rows.push({ key: `file:${path}`, kind: "file", file: path, info: file, collapsed, height: HEADER_HEIGHT });
     if (collapsed) continue;
+    const placed = new Set();
     const thread = (t, note, inline, under = null) => {
       const id = t.comment.comment_id;
+      placed.add(id);
       const resolved = resolution(t) !== "open";
       // A resolved thread stays a marker even while open in the drawer, so its history shows once.
       if (inline && resolved) {
@@ -378,6 +381,12 @@ export function reviewRows(files, changes, threads, width, ui) {
         for (const pair of alignedRows(alignBlock(removes.map((l) => l.text), adds.map((l) => l.text)))) {
           pushSplit(pair.removeIndex == null ? null : removes[pair.removeIndex], pair.addIndex == null ? null : adds[pair.addIndex]);
         }
+      }
+    }
+    // A comment on a line the diff doesn't show (hidden context, say) still gets a row, so stepping reaches it.
+    for (const list of group.inline.values()) {
+      for (const t of list) {
+        if (!placed.has(t.comment.comment_id)) thread(t, `Line ${t.comment.lines.start} · not in the lines shown`, false);
       }
     }
   }
