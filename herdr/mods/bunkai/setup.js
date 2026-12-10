@@ -4,7 +4,7 @@ import { exec, home, run } from "herdr";
 import { checkServer } from "./api.js";
 import { serverUrl } from "./config.js";
 import { forgetCommands, hasCommand } from "./github.js";
-import { button } from "./ui.js";
+import { busy, button } from "./ui.js";
 
 const KATA_REPO = "https://github.com/martint/kata";
 const INSTALL = {
@@ -126,9 +126,9 @@ export class Setup {
         .child(status("jj", this.jj, button("setup-jj", "Install jj", () => this.install("jj", space), t)))
         .child(status("kata", this.kata, button("setup-kata", "Install kata", () => this.install("kata", space), t))))
       .child(h_flex().gap(8)
-        .when(Boolean(canStart), (e) => e.child(
-          button("setup-start", this.starting ? "Starting…" : "Start kata", (cx) => this.start(folders, space, cx, retry), t, true),
-        ))
+        .when(Boolean(canStart), (e) => e.child(this.starting
+          ? busy("Starting…", t)
+          : button("setup-start", "Start kata", (cx) => this.start(folders, space, cx, retry), t, true)))
         .child(button("setup-check", "Check again", (cx) => this.check(cx), t))
         .child(button("setup-retry", "Retry", (cx) => retry(cx), t))
         .child(button("setup-settings", "Server settings", () => settings(), t)))

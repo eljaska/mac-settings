@@ -13,7 +13,7 @@ import { reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_I
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
 import { composerDrawer, threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, labelsByAgent, moveAgent, promptHasText, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
-import { FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, button, chip, toggleSwitch, diffColors } from "./ui.js";
+import { FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors } from "./ui.js";
 import {
   checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, hasCommand, mergeBlocker,
   mergePullRequest, removeTerminal, startCleanupAgent, syncProblem,
@@ -1841,7 +1841,7 @@ export default class Bunkai extends View {
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().text_color(t.dim).child("GitHub PR"))
           .child(div().flex_1().min_w(0).h(28).child(Input.new(this.importInput).h_full().text_size(12)))
-          .child(button("picker-import", this.importing ? "Importing…" : "Import", (cx) => this.importPr(cx), t, true)))
+          .child(this.importing ? busy("Importing…", t) : button("picker-import", "Import", (cx) => this.importPr(cx), t, true)))
         .when(Boolean(this.importError), (e) => e.child(div().text_size(11).text_color(t.ansi1).child(this.importError)));
     let list;
     if (this.error && this.offline) {
@@ -2173,7 +2173,7 @@ export default class Bunkai extends View {
         .child(div().flex_none().font_semibold().child(g.prs ? `GitHub (${prs.length})` : "GitHub"))
         .when(Boolean(g.repo), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(g.repo.slug)))
         .child(div().flex_1())
-        .child(button("gh-refresh", g.loading ? "…" : "↻", (cx) => this.refreshGithub(cx), t)))
+        .child(g.loading ? busy("Refreshing…", t) : button("gh-refresh", "↻", (cx) => this.refreshGithub(cx), t)))
       .child(v_flex().py(2).children(rows));
   }
 
@@ -2187,7 +2187,7 @@ export default class Bunkai extends View {
     const state = pr.state === "MERGED" ? chip("Merged", t.ansi5, t) : pr.state === "CLOSED" ? chip("Closed", t.ansi1, t)
       : pr.isDraft ? chip("Draft", null, t) : null;
     const merging = g.merging === pr.number;
-    const mergeLabel = merging ? "Merging…" : g.confirm === pr.number ? `${g.repo.method} merge?` : "Merge";
+    const mergeLabel = g.confirm === pr.number ? `${g.repo.method} merge?` : "Merge";
     return v_flex().id(`pr-${pr.number}`).flex_none().px(10).py(4).gap(3)
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_color(t.accent).child(`#${pr.number}`))
@@ -2199,7 +2199,9 @@ export default class Bunkai extends View {
         .child(button(`pr-web-${pr.number}`, "↗", () => {
           exec("open", [pr.url]).catch(() => null);
         }, t))
-        .when(open && !blocker, (e) => e.child(button(`pr-merge-${pr.number}`, mergeLabel, (cx) => this.mergePr(pr, cx), t, true))))
+        .when(open && !blocker, (e) => e.child(merging
+          ? busy("Merging…", t)
+          : button(`pr-merge-${pr.number}`, mergeLabel, (cx) => this.mergePr(pr, cx), t, true))))
       .when(open && Boolean(blocker) && blocker !== sync, (e) => e.child(div().text_size(10).text_color(t.dim).child(blocker)));
   }
 
