@@ -138,6 +138,9 @@ export default class Bunkai extends View {
     this.importing = false;
     this.importError = null;
     this.githubStatus = null;
+    this.verdictInput = InputState.new({ placeholder: "What needs to change" });
+    this.verdictInput.on("submit", (_e, cx) => this.requestChanges(cx));
+    this.requesting = false;
     this.moving = new Set();
     this.showOtherAgents = false;
     this.tellAgents = true;
@@ -1385,6 +1388,60 @@ export default class Bunkai extends View {
     });
   }
 
+  // GitHub asks for a reason with Request changes: the first press opens a field for it, the next sends it.
+  requestChanges(cx) {
+    if (!this.requesting) {
+      this.requesting = true;
+      this.focusSoon(this.verdictInput, cx);
+      cx.notify();
+      return;
+    }
+    const body = this.verdictInput.value().trim();
+    if (!body) {
+      this.notice = "Say what needs to change";
+      cx.notify();
+      return;
+    }
+    this.requesting = false;
+    this.verdictInput.set_value("");
+    this.publish(cx, { event: "REQUEST_CHANGES", body });
+  }
+
+  // Brings in the PR's new comments and head from GitHub; kata skips what it already imported.
+  refreshFromGithub(cx) {
+    const pr = this.view?.manifest.github_pr;
+    if (!pr) return;
+    this.mutate(cx, () => kata.importGithubPr(pr.html_url));
+  }
+
+  renderPrBar(pr, drafts, t) {
+    const withDrafts = (verb) => (drafts > 0 ? `Publish ${drafts} and ${verb}` : verb[0].toUpperCase() + verb.slice(1));
+    // The GitHub section looks the PR up; a merged or closed one takes no verdict.
+    const state = (this.github.prs ?? []).find((p) => p.number === pr.number)?.state ?? "OPEN";
+    const open = state === "OPEN";
+    return v_flex().flex_none().px(14).py(6).gap(6).border_b(1).border_color(t.border)
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_none().text_color(t.dim).child("GitHub"))
+        .child(div().flex_1().min_w(0).truncate().child(`${pr.owner}/${pr.repo}#${pr.number}`))
+        .child(button("pr-bar-web", "↗", () => {
+          exec("open", [pr.html_url]).catch(() => null);
+        }, t))
+        .child(button("pr-bar-refresh", "Refresh from GitHub", (cx) => this.refreshFromGithub(cx), t))
+        .when(!open, (e) => e.child(chip(state === "MERGED" ? "Merged" : "Closed", state === "MERGED" ? t.ansi5 : t.ansi1, t)))
+        .when(open, (e) => e.child(button("pr-bar-request", this.requesting ? "Cancel" : withDrafts("request changes"), (cx) => {
+          if (this.requesting) {
+            this.requesting = false;
+            cx.notify();
+          } else {
+            this.requestChanges(cx);
+          }
+        }, t)))
+        .when(open, (e) => e.child(button("pr-bar-approve", withDrafts("approve"), (cx) => this.publish(cx, { event: "APPROVE" }), t, true))))
+      .when(open && this.requesting, (e) => e.child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).h(28).child(Input.new(this.verdictInput).h_full().text_size(12)))
+        .child(button("pr-bar-send", "Request changes", (cx) => this.requestChanges(cx), t, true))));
+  }
+
   agentsOnReview() {
     if (!this.space || !this.current) return [];
     const labels = labelsByAgent();
@@ -1806,7 +1863,9 @@ export default class Bunkai extends View {
     const content = view.diff_unavailable
       ? this.message("This review's commits are no longer in the repo, so there's no diff to show.", t)
       : h_flex().flex_1().min_h(0).child(this.renderSidebar(t)).child(this.renderSidebarDivider(t)).child(this.renderDiff(t));
-    return v_flex().flex_1().min_h(0).child(header).when(this.choosingPatchset, (e) => e.child(this.renderVersions(t))).child(summary).child(content);
+    return v_flex().flex_1().min_h(0).child(header)
+      .when(Boolean(m.github_pr), (e) => e.child(this.renderPrBar(m.github_pr, drafts, t)))
+      .when(this.choosingPatchset, (e) => e.child(this.renderVersions(t))).child(summary).child(content);
   }
 
   versionLabel() {
