@@ -640,10 +640,7 @@ export default class Bunkai extends View {
     if (!pick || pick.pane !== this.pane || pick.id === this.menuPick) return;
     this.menuPick = pick.id;
     this.menuOpen = false;
-    cx.spawn(async (cx) => {
-      this.runMenu(pick, cx);
-      cx.notify();
-    });
+    this.afterRender(cx, (cx) => this.runMenu(pick, cx));
   }
 
   runMenu({ action, key, half }, cx) {
