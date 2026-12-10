@@ -935,6 +935,8 @@ export default class Bunkai extends View {
       try {
         // The head checked against the review just now; gh refuses if the branch moved since.
         await mergePullRequest(g.repo, pr, pr.headRefOid);
+        // Until the refresh below lands, the row would otherwise show the open PR's Merge button again.
+        pr.state = "MERGED";
         g.note = `Merged #${pr.number} into ${g.repo.base}`;
         try {
           await this.handOffCleanup({ repo: g.repo, pr, root: g.root, tipChange: g.review.tipChange, target }, cx);
