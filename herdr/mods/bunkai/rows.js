@@ -143,6 +143,66 @@ export function expandChange(change, tipText) {
   return { ...change, hunks: [{ kind: "regular", base_range: { start: 1, end: 1 }, tip_range: { start: 1, end: tip.length + 1 }, lines }], expanded: true };
 }
 
+// How many hidden lines one press of an expander shows.
+export const REVEAL_STEP = 20;
+
+// A file's hunks with the hidden lines between and around them as gap entries ({ kind: "gap", index, hidden }),
+// and the lines reveal asks for shown as context. reveal maps a gap (index i is the one above hunk i; hunks.length
+// is below the last) to { up, down }: lines shown going up from the hunk below it, and down from the hunk above it.
+// Without the tip's text nothing can be shown, and the size of the gap below the last hunk is unknown (hidden: null).
+export function revealGaps(change, tipText, reveal) {
+  const hunks = change.hunks ?? [];
+  if (change.expanded || !hunks.length || hunks.some((h) => h.kind !== "regular")) return change;
+  const tip = tipText == null ? null : tipText.replace(/\n$/, "").split("\n");
+  const firstTip = (h) => h.lines.find((l) => l.tip_line != null)?.tip_line ?? h.tip_range?.start ?? 1;
+  const afterTip = (h) => {
+    const last = [...h.lines].reverse().find((l) => l.tip_line != null);
+    return last ? last.tip_line + 1 : h.tip_range?.start ?? 1;
+  };
+  let offset = 0;
+  const context = (from, to) => {
+    const lines = [];
+    for (let n = from; n < to; n++) lines.push({ origin: "context", base_line: n - offset, tip_line: n, content: tip[n - 1] });
+    return lines;
+  };
+  const out = [];
+  let current = null;
+  for (let g = 0; g <= hunks.length; g++) {
+    const from = g === 0 ? 1 : afterTip(hunks[g - 1]);
+    const to = g < hunks.length ? firstTip(hunks[g]) : tip ? tip.length + 1 : null;
+    const size = to == null ? null : Math.max(0, to - from);
+    const asked = reveal?.get(g) ?? {};
+    const down = tip && g > 0 ? Math.min(asked.down ?? 0, size) : 0;
+    const up = tip && g < hunks.length ? Math.min(asked.up ?? 0, size - down) : 0;
+    const hidden = size == null ? null : size - down - up;
+    if (current && down) current.lines.push(...context(from, from + down));
+    if (hidden !== 0) {
+      if (current) out.push(current);
+      current = null;
+      out.push({ kind: "gap", index: g, hidden, above: g > 0, below: g < hunks.length });
+    }
+    if (g === hunks.length) break;
+    current ??= { kind: "regular", lines: [] };
+    if (up) current.lines.push(...context(to - up, to));
+    current.lines.push(...hunks[g].lines);
+    for (const line of hunks[g].lines) {
+      if (line.origin === "added") offset += 1;
+      if (line.origin === "removed") offset -= 1;
+    }
+  }
+  if (current) out.push(current);
+  for (const hunk of out) {
+    if (hunk.kind !== "regular") continue;
+    const span = (key) => {
+      const numbers = hunk.lines.map((l) => l[key]).filter((n) => n != null);
+      return numbers.length ? { start: numbers[0], end: numbers[numbers.length - 1] + 1 } : null;
+    };
+    hunk.base_range = span("base_line");
+    hunk.tip_range = span("tip_line");
+  }
+  return { ...change, hunks: out };
+}
+
 // Every thread of the review, grouped by file: { file: [...], elsewhere: [...], inline: Map } per path.
 // endpoints: the { base, tip } commits of the diff shown, which decide what can be placed inline.
 export function threadsByFile(view, endpoints) {
@@ -246,6 +306,24 @@ export function reviewRows(files, changes, threads, width, ui) {
     const split = !ui.unified && file.status !== "added" && file.status !== "deleted";
     for (const [hunkIndex, hunk] of prepare(change).entries()) {
       const at = `${path}:${hunkIndex}`;
+      // Expanders: one row that shows everything when little is hidden, else one per direction there's a hunk on.
+      if (hunk.kind === "gap") {
+        const expander = (dir, text) =>
+          rows.push({ key: `expand:${path}:${hunk.index}:${dir}`, kind: "expand", file: path, gap: hunk.index, dir, text, height: LINE_HEIGHT });
+        const few = hunk.hidden != null && hunk.hidden <= REVEAL_STEP;
+        const count = (n) => `${n} hidden line${n === 1 ? "" : "s"}`;
+        if (few && hunk.above && hunk.below) expander("all", `↕  Show ${count(hunk.hidden)}`);
+        else if (few && hunk.above) expander("down", `↓  Show ${count(hunk.hidden)}`);
+        else if (few) expander("up", `↑  Show ${count(hunk.hidden)}`);
+        else {
+          if (hunk.above) expander("down", `↓  Show ${REVEAL_STEP} more lines`);
+          if (hunk.above && hunk.below && hunk.hidden != null) {
+            rows.push({ key: `hidden:${path}:${hunk.index}`, kind: "expand", file: path, gap: hunk.index, dir: "all", text: `⋯  ${count(hunk.hidden)}`, height: LINE_HEIGHT });
+          }
+          if (hunk.below) expander("up", `↑  Show ${REVEAL_STEP} more lines`);
+        }
+        continue;
+      }
       if (hunk.kind === "conflict") {
         rows.push({ key: `hunk:${at}`, kind: "hunk", file: path, text: "Conflict", height: HUNK_HEIGHT });
         for (const [termIndex, term] of hunk.terms.entries()) {
