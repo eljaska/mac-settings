@@ -2257,14 +2257,17 @@ export default class Bunkai extends View {
   }
 
   renderToolbar(t) {
-    const total = this.threads.all.filter((x) => this.shows(x)).length;
+    // The comments the arrows step through: what the diff shows, so a selected commit counts only its own.
+    const stops = this.currentRows().filter((row) => row.kind === "thread" || row.kind === "marker");
+    const at = this.thread ? stops.findIndex((row) => row.thread.comment.comment_id === this.thread) : -1;
+    const position = at >= 0 ? `${at + 1}/${stops.length}` : String(stops.length);
     const statuses = [["draft", "Draft", t.ansi3], ["open", "Open", t.ansi4], ["resolved", "Resolved", t.ansi2]];
     const flags = [["must-do", "Must do", t.ansi1], ["suggestion", "Suggestion", t.ansi4], ["question", "Question", t.ansi5]];
     const modes = [["both", "Both"], ["diff", "Diff"], ["comments", "Comments"]];
     return h_flex().min_h(34).flex_none().flex_wrap().px(12).py(4).gap(6).items_center().border_b(1).border_color(t.border).text_size(11)
       .child(div().flex_none().text_color(t.dim).child("Comments"))
       .child(button("comment-prev", "‹", (cx) => this.stepComment(-1, cx), t))
-      .child(div().flex_none().text_color(t.dim).child(String(total)))
+      .child(div().flex_none().text_color(t.dim).child(position))
       .child(button("comment-next", "›", (cx) => this.stepComment(1, cx), t))
       .child(div().w(10).flex_none())
       .children(statuses.map(([key, label, color]) => this.toggleChip(`status-${key}`, label, this.statuses.has(key), color, (cx) => this.toggleIn(this.statuses, key, cx), t)))
