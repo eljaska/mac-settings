@@ -21,6 +21,12 @@ export function button(id, text, onClick, t, primary = false) {
     .child(text);
 }
 
+// What stands in for a button while its action runs: the same size, no hover and nothing to click.
+export function busy(text, t) {
+  return div().h(26).px(10).flex().flex_none().items_center().rounded(6).text_size(12).border_1().border_color(t.border)
+    .text_color(t.dim).child(text);
+}
+
 export function chip(text, color, t) {
   return div().flex_none().px(5).py(1).rounded(4).border_1().border_color(color ?? t.border).text_size(10).text_color(color ?? t.muted).child(text);
 }
