@@ -1,8 +1,8 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, TextView, InputState, Input } from "gpui-base";
 import {
-  props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay, window,
-  nextCommand,
+  props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, hc, shared, setShared, openOverlay, closeOverlay,
+  window, nextCommand,
 } from "herdr";
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
 import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
@@ -14,8 +14,8 @@ import { composerDrawer, threadDrawer } from "./drawer.js";
 import { agentsInSpace, checkLabel, labelsByAgent, moveAgent, promptHasText, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
 import { FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, button, chip, toggleSwitch, diffColors } from "./ui.js";
 import {
-  checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, mergeBlocker, mergePullRequest,
-  removeTerminal, startCleanupAgent, syncProblem,
+  checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, hasCommand, mergeBlocker,
+  mergePullRequest, removeTerminal, startCleanupAgent, syncProblem,
 } from "./github.js";
 
 // Unique to this load of the module: a hot reload loads it again.
@@ -942,9 +942,13 @@ export default class Bunkai extends View {
   }
 
   // The review's agent tidies up if it has one (it's in the repo already, so nobody else edits beside it); else a
-  // background agent does, and is removed when it finishes.
+  // background Claude Code does, and is removed when it finishes. Without jj, or with neither, the person is told.
   async handOffCleanup(info, cx) {
     const g = this.github;
+    if (!(await hasCommand("jj"))) {
+      g.cleanup = { state: "skipped", text: "jj isn't installed here, so the local repo was left as it was" };
+      return;
+    }
     const agents = this.agentsOnReview();
     if (agents.length) {
       await this.sendToAgents([agents[0]], cleanupTask({ ...info, background: false }), cx);
@@ -959,6 +963,10 @@ export default class Bunkai extends View {
       return;
     }
     if (existing) await removeTerminal(existing.address);
+    if (!(await hasCommand("claude"))) {
+      g.cleanup = { state: "skipped", text: `run jj git fetch in ${info.root} to bring the merge into your local repo` };
+      return;
+    }
     const address = await startCleanupAgent(name, info.root, cleanupTask({ ...info, background: true }));
     g.cleanup = { state: "running", address };
     this.watchCleanup(address, cx);
@@ -1974,6 +1982,7 @@ export default class Bunkai extends View {
       done: `Tidied up: ${c.text}`,
       blocked: `Tidy-up needs you: ${c.text}`,
       failed: `Tidy-up failed: ${c.text}`,
+      skipped: `Not tidied up: ${c.text}`,
     }[c.state];
     const color = c.state === "blocked" || c.state === "failed" ? t.ansi1 : c.state === "done" ? t.ansi2 : t.dim;
     return h_flex().px(10).py(3).gap(6).items_center()

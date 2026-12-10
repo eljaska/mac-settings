@@ -179,6 +179,16 @@ export function cleanupTask({ repo, pr, root, tipChange, background }) {
   return lines.join("\n");
 }
 
+// Whether a program can be run, asked once per load of the mod. A missing one throws or exits 127, depending on how
+// the host reports it.
+const installed = new Map();
+export function hasCommand(name) {
+  if (!installed.has(name)) {
+    installed.set(name, exec(name, ["--version"], { cwd: home(), timeout: 10000 }).then((r) => r.code === 0, () => false));
+  }
+  return installed.get(name);
+}
+
 // One background cleanup per review at a time: the terminal's name says which review it's for.
 export function cleanupName(repoName, number) {
   const slug = repoName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
