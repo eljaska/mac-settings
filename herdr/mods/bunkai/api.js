@@ -4,10 +4,12 @@ const base = serverUrl;
 const enc = encodeURIComponent;
 const repoBase = (repo) => `/api/repos/${enc(repo)}`;
 
+// kind is the server's error_kind, such as "head_drift" when a GitHub PR's head moved since it was imported.
 export class KataError extends Error {
-  constructor(status, message) {
+  constructor(status, message, kind = null) {
     super(message);
     this.status = status;
+    this.kind = kind;
   }
 }
 
@@ -27,11 +29,13 @@ async function request(method, path, body) {
   }
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
+    let kind = null;
     try {
       const json = await response.json();
       detail = json.error ?? detail;
+      kind = json.error_kind ?? null;
     } catch {}
-    throw new KataError(response.status, detail);
+    throw new KataError(response.status, detail, kind);
   }
   if (response.status === 204) return null;
   return response.json();
@@ -71,6 +75,14 @@ export const kata = {
 
   startSession: (repo, number) => request("POST", `${reviewBase(repo, number)}/sessions`),
   publishSession: (repo, number, session) => request("POST", `${sessionBase(repo, number, session)}/publish`),
+  // event is COMMENT, APPROVE or REQUEST_CHANGES; kata publishes the session and posts it to the PR together.
+  publishToGithub: (repo, number, session, event, body) =>
+    request("POST", `${sessionBase(repo, number, session)}/publish-github`, { event, body: body || undefined }),
+
+  // { connected, github_login, error }: whether gh is installed and signed in.
+  githubStatus: () => request("GET", "/api/github/status"),
+  // Creates the review for a PR link, or refreshes the one already imported: { repo_name, review }.
+  importGithubPr: (url) => request("POST", "/api/github/import", { url }),
   discardSession: (repo, number, session) => request("POST", `${sessionBase(repo, number, session)}/discard`),
 
   createComment: (repo, number, session, input) => request("POST", `${sessionBase(repo, number, session)}/comments`, input),
