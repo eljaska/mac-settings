@@ -69,7 +69,9 @@ export const kata = {
   archiveReview: (repo, number) => request("POST", `${reviewBase(repo, number)}/archive`),
   unarchiveReview: (repo, number) => request("DELETE", `${reviewBase(repo, number)}/archive`),
   deleteReview: (repo, number) => request("DELETE", reviewBase(repo, number)),
-  commitDiff: (repo, number, change) => request("GET", `${reviewBase(repo, number)}/commits/${enc(change)}/diff`),
+  // One commit's own diff, by commit id: the review's route takes a change id, which kata resolves to the change's
+  // current commit, not the one an earlier patchset recorded.
+  commitDiff: (repo, commit) => request("GET", `${repoBase(repo)}/browse/commits/${enc(commit)}/diff`),
   fileDiff: (repo, number, path, version = {}) =>
     request("GET", `${reviewBase(repo, number)}/file-diff${query({ path, ps: version.patchset, compare: version.compare })}`),
 
@@ -95,13 +97,17 @@ export const kata = {
 };
 
 // The next event from the server's stream (SSE "data:" line), or null when none came within the window.
-// curl is killed as soon as one arrives, so nothing lingers between calls.
+// curl is killed as soon as one arrives, so nothing lingers between calls. With no event, curl's own status says
+// why: 28 is the window running out, anything else (7: can't connect, 22: an HTTP error) throws, so the caller backs
+// off and reloads once kata answers again.
 const WAIT_SECONDS = 280;
 export async function nextEvent(exec) {
   const url = await base();
-  const script = `exec 3< <(exec curl -sN --max-time ${WAIT_SECONDS} '${url}/api/events'); pid=$!
-while IFS= read -r line <&3; do case "$line" in data:*) echo "\${line#data: }"; kill $pid 2>/dev/null; exit 0;; esac; done`;
-  const result = await exec("bash", ["-c", script], { timeout: (WAIT_SECONDS + 10) * 1000 });
+  // The address is an argument ($1), never part of the script: Bash would parse a quote in it as code.
+  const script = `exec 3< <(exec curl -sN --fail --max-time ${WAIT_SECONDS} "$1/api/events"); pid=$!
+while IFS= read -r line <&3; do case "$line" in data:*) echo "\${line#data: }"; kill $pid 2>/dev/null; exit 0;; esac; done
+wait $pid; status=$?; [ $status -eq 28 ] && exit 0; exit $status`;
+  const result = await exec("bash", ["-c", script, "bash", url], { timeout: (WAIT_SECONDS + 10) * 1000 });
   const line = result.stdout.trim();
   if (!line) {
     if (result.code !== 0) throw new KataError(0, `Can't reach kata at ${url}`);

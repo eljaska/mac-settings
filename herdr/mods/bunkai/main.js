@@ -1,5 +1,7 @@
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, Textarea, TextView, InputState, Input } from "gpui-base";
+import {
+  v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextareaState, Textarea, TextView, InputState, Input,
+} from "gpui-base";
 import {
   props, panes, focused, spaces, theme, settings, run, checking, knownAgents, exec, shared, setShared, openOverlay, closeOverlay,
   window, nextCommand,
@@ -14,13 +16,16 @@ import {
   REVEAL_STEP, SPLIT_CARD_INDENT,
 } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
-import { agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, queueMessage, reviewKey, setLabel, UNASSIGNED } from "./agents.js";
 import {
-  FLAGS, FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, toggleSwitch, diffColors, onCommandEnter,
+  agentsInSpace, checkLabel, isListening, labelsByAgent, moveAgent, processRunning, queueMessage, reviewKey, setLabel, UNASSIGNED,
+} from "./agents.js";
+import {
+  FLAGS, FLAG_COLORS, FLAG_LABELS, RESOLUTION_LABELS, STATUS_LETTERS, statusColor, busy, button, chip, diffColors,
+  onCommandEnter,
 } from "./ui.js";
 import {
-  checksState, cleanupName, cleanupOutcome, cleanupTask, findPullRequests, findTerminal, githubRepo, hasCommand, mergeBlocker,
-  mergePullRequest, removeTerminal, startCleanupAgent, syncProblem,
+  checksState, cleanupTask, findPullRequests, githubRepo, hasCommand, mergeBlocker, mergePullRequest, pullRequest,
+  pullRequestState, syncProblem,
 } from "./github.js";
 
 // Unique to this load of the module: a hot reload loads it again.
@@ -35,6 +40,11 @@ const MENU_CLICK_GRACE_MS = 700;
 const SIDEBAR_WIDTH = 280;
 const SIDEBAR_MIN = 220;
 const SIDEBAR_SHARED = "bunkai.sidebar-width";
+// { collapsed: [section], heights: { section: px } } for the sidebar's sections, the same in every pane.
+const SECTIONS_SHARED = "bunkai.sidebar-sections";
+// The tallest Agents and Commits get without a drag, and the least a drag leaves for Files.
+const SECTION_HEIGHTS = { agents: 200, commits: 220 };
+const FILES_MIN = 120;
 const DIVIDER_WIDTH = 5;
 const DIFF_FETCHES = 6;
 const reviewLabel = (repo, number) => `${repo}#${number}`;
@@ -42,15 +52,19 @@ const sameReview = (a, b) => Boolean(a && b && a.repo === b.repo && a.review ===
 const livePanes = () => new Set(panes().map((p) => p.pane));
 const spaceOfTab = (tab) => spaces().find((s) => s.tabs.some((t) => t.id === tab)) ?? null;
 const mono = () => settings().font_family ?? "JetBrains Mono";
+// Event positions and measured sizes are window px; row heights, card sizes and scroll offsets are layout px.
+const zoom = () => Number(settings().zoom) || 1;
 const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
 // While a PR's checks run, or GitHub hasn't worked out whether it can merge, look again this often.
 const GITHUB_RECHECK_MS = 30000;
-// A background tidy-up is checked this often, and stopped after this long.
-const CLEANUP_POLL_MS = 4000;
-const CLEANUP_LIMIT_MS = 20 * 60 * 1000;
+// How long a PR waiting in a merge queue is followed before the tidy-up is left to the person.
+const MERGE_QUEUE_LIMIT_MS = 60 * 60 * 1000;
 // One review's GitHub section: what was found, and any merge or tidy-up in progress.
 const githubState = (target) => ({ for: target, gen: 0, loading: false, repo: null, root: null, prs: null, review: null, error: null,
-  confirm: null, merging: null, note: null, cleanup: null, watching: null });
+  confirm: null, merging: null, note: null, cleanup: null });
+
+const confirming = (g, pr) =>
+  g.confirm?.number === pr.number && g.confirm.head === pr.headRefOid && g.confirm.base === pr.baseRefName;
 
 // What a publish holds, for the note to agents: "2 new comments and 1 reply"; null when it's only resolutions.
 function publishedSummary(drafts) {
@@ -130,7 +144,8 @@ export default class Bunkai extends View {
     this.width = 1000;
     this.error = null;
     this.notice = null;
-    this.busy = false;
+    // A write still running when the pane restarts keeps its hold: only the write that took it lets it go.
+    this.busy ??= null;
     this.repos = null;
     this.repo = null;
     this.reviews = new Map();
@@ -148,6 +163,7 @@ export default class Bunkai extends View {
     this.moving = new Set();
     this.showOtherAgents = false;
     this.tellAgents = true;
+    this.postToGithub = true;
     this.adopting = new Set();
     this.openInSpace = null;
     this.reconciled = null;
@@ -229,6 +245,7 @@ export default class Bunkai extends View {
 
   resetReview() {
     this.view = null;
+    this.awaitingView = false;
     this.drift = null;
     this.scrollX = 0;
     this.expanded = new Map();
@@ -285,6 +302,15 @@ export default class Bunkai extends View {
           this.tab = panes().find((p) => p.pane === pane)?.tab ?? record?.tab ?? null;
           this.space = spaceOfTab(this.tab)?.id ?? record?.space ?? null;
           if (record && "review" in record) this.current = record.review;
+          // A pane made with a review (Open review, bunkai open) takes it only if no other pane has it meanwhile.
+          if (this.current && !sameReview(record?.review, this.current)) {
+            const owner = await this.takeHere(this.current.repo, this.current.review).catch((e) => ({ taken: false, error: e }));
+            if (!owner.taken) {
+              if (owner.tab) run("tab.select", { id: owner.tab });
+              if (owner.error) this.pickerNotice = `Couldn't open ${reviewLabel(this.current.repo, this.current.review)}: ${owner.error.message ?? owner.error}`;
+              this.current = null;
+            }
+          }
           await this.persist();
           this.notice = null;
           this.openCompanion();
@@ -307,7 +333,7 @@ export default class Bunkai extends View {
   async persist() {
     if (!this.pane) return;
     const record = { key: this.key, space: this.space, tab: this.tab, review: this.current };
-    await updateState(livePanes(), (state) => {
+    await updateState((state) => {
       state.panes[this.pane] = record;
     });
   }
@@ -326,6 +352,7 @@ export default class Bunkai extends View {
   // ---- Loading -------------------------------------------------------------
 
   load(cx) {
+    this.loadGeneration = (this.loadGeneration ?? 0) + 1;
     const target = this.current;
     this.mode = "review";
     this.error = null;
@@ -337,8 +364,10 @@ export default class Bunkai extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const view = await kata.review(target.repo, target.review, this.version());
-        if (!sameReview(this.current, target)) return;
+        const asked = this.version();
+        const ticket = (this.viewTicket = (this.viewTicket ?? 0) + 1);
+        const view = await kata.review(target.repo, target.review, asked);
+        if (!this.stillWanted(target, asked, ticket)) return;
         this.setView(view);
         this.rename();
         this.fetchDiffs(target, cx);
@@ -357,13 +386,59 @@ export default class Bunkai extends View {
     return { patchset: this.patchset ?? undefined, compare: this.compare ?? undefined };
   }
 
+  // Whether a response asked for with this review and version is still for what's selected: one that arrives after
+  // another patchset was picked would replace the view under the new selection.
+  // Each request also takes a ticket, so of two that both asked for the latest, only the newer one is applied.
+  stillWanted(target, asked, ticket) {
+    const now = this.version();
+    return ticket === this.viewTicket && sameReview(this.current, target)
+      && now.patchset === asked.patchset && now.compare === asked.compare;
+  }
+
   latestPatchset() {
     return this.view?.manifest.current_patchset ?? 1;
   }
 
   // Comments go on the latest patchset's endpoints only, as in the web UI's cumulative view.
   writable() {
-    return this.patchset == null && this.compare == null;
+    return this.patchset == null && this.compare == null && !this.awaitingView;
+  }
+
+  // Session actions and verdicts cover every draft and the PR's live head, so only the latest patchset offers them.
+  sessionBlocked() {
+    if (this.awaitingView) return "the new patchset";
+    return this.writable() ? null : "the latest patchset";
+  }
+
+  // A verdict is on code the pane showed: the full latest diff, which kata may be unable to produce.
+  verdictBlocked() {
+    const blocked = this.sessionBlocked();
+    if (blocked) return `Approve from ${blocked}`;
+    if (this.view?.diff_unavailable) return "No diff to approve";
+    const hunks = this.hunksProblem();
+    return hunks && `Approve once ${hunks}`;
+  }
+
+  // Whether every file shown has its hunks: null, or what's still missing.
+  hunksProblem() {
+    if (this.scopeLoading) return "the commit loads";
+    const loaded = this.scope ? this.scope.changes : this.changes;
+    let pending = false;
+    for (const file of this.files) {
+      const change = loaded.get(file.path);
+      if (change?.error) return "every file loads (click a failed one to retry)";
+      if (!change) pending = true;
+    }
+    return pending ? "the diff loads" : null;
+  }
+
+  // Merging ships the review's latest tip, so it's offered only where that's what the pane shows.
+  mergeViewBlocked() {
+    const blocked = this.sessionBlocked();
+    if (blocked) return `Merge from ${blocked}`;
+    if (this.view?.diff_unavailable) return "No diff to merge from";
+    const hunks = this.hunksProblem();
+    return hunks && `Merge once ${hunks}`;
   }
 
   selectVersion(patchset, compare, cx) {
@@ -375,12 +450,22 @@ export default class Bunkai extends View {
 
   setView(view) {
     const patchsetChanged = this.view && view.manifest.current_patchset !== this.view.manifest.current_patchset;
-    if (patchsetChanged) this.changes = new Map();
+    // Cached hunks belong to the diff's endpoints, not its patchset number, which can stay the same while they move.
+    const endpointsChanged = this.view && (view.diff.base !== this.view.diff.base || view.diff.tip !== this.view.diff.tip);
+    if (patchsetChanged || endpointsChanged) this.changes = new Map();
     this.view = view;
+    this.awaitingView = false;
+    // New endpoints move lines: a file expanded or lines revealed on the old ones would show its rows and numbers.
     if (patchsetChanged) {
       this.scope = null;
       this.scopeLoading = null;
+      this.pendingCommit = null;
       this.commitDiffs = new Map();
+    }
+    if (patchsetChanged || endpointsChanged) {
+      this.expanded = new Map();
+      this.reveals = new Map();
+      this.parkComposer(patchsetChanged ? "A new patchset came in" : "The diff changed");
     }
     this.derive();
   }
@@ -498,6 +583,18 @@ export default class Bunkai extends View {
     });
   }
 
+  // A new comment's line is numbered against the diff it was opened on. When another one is shown (a commit, all
+  // commits, a new patchset) it closes, keeping its text for the next line clicked, which takes that diff's endpoint.
+  // A draft being edited keeps its own anchor.
+  parkComposer(why) {
+    if (this.drawer !== "compose" || !this.composer || this.composer.editing) return;
+    // Called once the new diff is in place: a comment whose side keeps the same endpoint stays open.
+    const side = this.composer.kind === "line" ? this.composer.side : "tip";
+    if (this.composer.anchor?.anchor_commit_id === this.anchor(side).anchor_commit_id) return;
+    this.drawer = null;
+    this.notice = `${why}: click a line to place your comment again`;
+  }
+
   // The commit picked last, whether its diff has arrived or not; null is all commits.
   wantedCommit() {
     return this.scopeLoading ?? this.scope?.commit.change_id ?? null;
@@ -510,7 +607,9 @@ export default class Bunkai extends View {
     this.reveals = new Map();
     if (!commit || this.wantedCommit() === commit.change_id) {
       this.scopeLoading = null;
+      this.pendingCommit = null;
       this.scope = null;
+      this.parkComposer("All commits are shown");
       this.derive();
       this.scroll.scroll_to_item(0, "top");
       cx.notify();
@@ -518,11 +617,13 @@ export default class Bunkai extends View {
     }
     const show = (diff) => {
       this.scopeLoading = null;
+      this.pendingCommit = null;
       this.scope = { commit, diff, changes: new Map(diff.files.map((f) => [f.path, f])) };
+      this.parkComposer("Another commit is shown");
       this.derive();
       this.scroll.scroll_to_item(0, "top");
     };
-    const cached = this.commitDiffs.get(commit.change_id);
+    const cached = this.commitDiffs.get(commit.commit_id);
     if (cached) {
       show(cached);
       cx.notify();
@@ -531,15 +632,22 @@ export default class Bunkai extends View {
     const target = this.current;
     const diffs = this.commitDiffs;
     this.scopeLoading = commit.change_id;
+    this.pendingCommit = commit.commit_id;
+    // Still this request: the same commit (two patchsets can share a change id), and the same patchset, whose new
+    // diffs map replaces this one.
+    const live = () => sameReview(this.current, target) && this.commitDiffs === diffs
+      && this.pendingCommit === commit.commit_id;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const diff = await kata.commitDiff(target.repo, target.review, commit.change_id);
-        diffs.set(commit.change_id, diff);
-        if (sameReview(this.current, target) && this.scopeLoading === commit.change_id) show(diff);
+        const diff = await kata.commitDiff(target.repo, commit.commit_id);
+        diffs.set(commit.commit_id, diff);
+        if (live()) show(diff);
       } catch (e) {
-        if (this.scopeLoading === commit.change_id) this.scopeLoading = null;
-        this.notice = e.message;
+        if (live()) {
+          this.scopeLoading = null;
+          this.notice = e.message;
+        }
       }
       cx.notify();
     });
@@ -555,18 +663,25 @@ export default class Bunkai extends View {
   }
 
   // Every file's hunks, a few at a time in display order, so the top of the review fills in first.
+  // The patchset is named even when it's the latest: left out, kata would answer for whichever is latest when the
+  // request lands, which a new patchset can change mid-load. A load writes only into the map it was started for, so
+  // one superseded by a newer load (another patchset, another review) stops without touching it.
   fetchDiffs(target, cx) {
-    const queue = this.files.map((f) => f.path).filter((path) => !this.changes.has(path));
-    const version = this.version();
+    const changes = this.changes;
+    const queue = this.files.map((f) => f.path).filter((path) => !changes.has(path) || changes.get(path).error);
+    const version = { ...this.version(), patchset: this.patchset ?? this.view.manifest.current_patchset };
+    const live = () => this.changes === changes && sameReview(this.current, target);
     const worker = async (cx) => {
-      while (queue.length && sameReview(this.current, target)) {
+      while (queue.length && live()) {
         const path = queue.shift();
+        let change;
         try {
-          const change = await kata.fileDiff(target.repo, target.review, path, version);
-          if (sameReview(this.current, target)) this.changes.set(path, change);
+          change = await kata.fileDiff(target.repo, target.review, path, version);
         } catch (e) {
-          if (sameReview(this.current, target)) this.changes.set(path, { path, error: e.message });
+          change = { path, error: e.message };
         }
+        if (!live()) return;
+        changes.set(path, change);
         this.bump();
         cx.notify();
       }
@@ -581,9 +696,13 @@ export default class Bunkai extends View {
     const live = () => generation === this.listening && sameReview(this.current, target);
     cx.spawn(async (cx) => {
       let failures = 0;
+      // Stream errors back off on their own count: a review reload can succeed while the event stream keeps failing.
+      let streamErrors = 0;
+      const pause = (ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
       while (live()) {
         // Touching cx each pass ends this loop once a newer build of the mod replaces this copy.
         await new Promise((resolve) => cx.timer.after(1, () => resolve()));
+        if (!live()) break;
         if (failures > 0) {
           // After the server was unreachable, reload once it answers: what changed meanwhile came without an event.
           try {
@@ -598,8 +717,11 @@ export default class Bunkai extends View {
         let event = null;
         try {
           event = await nextEvent(exec);
+          streamErrors = 0;
         } catch {
           failures = 1;
+          streamErrors += 1;
+          await pause(Math.min(30000, 2000 * streamErrors));
           continue;
         }
         if (!live() || !event || event.review_id !== reviewId) continue;
@@ -622,8 +744,20 @@ export default class Bunkai extends View {
   // Re-fetch comments and drafts after a change, keeping the loaded diffs.
   async reloadView(cx) {
     const target = this.current;
-    const view = await kata.review(target.repo, target.review, this.version());
-    if (!sameReview(this.current, target)) return;
+    const asked = this.version();
+    const ticket = (this.viewTicket = (this.viewTicket ?? 0) + 1);
+    let view;
+    try {
+      view = await kata.review(target.repo, target.review, asked);
+    } catch (e) {
+      // This reload's ticket made any load still running drop its answer: with nothing shown, offer Retry.
+      if (ticket === this.viewTicket && sameReview(this.current, target) && !this.view) {
+        this.error = e.message;
+        cx.notify();
+      }
+      throw e;
+    }
+    if (!this.stillWanted(target, asked, ticket)) return;
     this.setView(view);
     this.rename();
     this.fetchDiffs(target, cx);
@@ -631,22 +765,45 @@ export default class Bunkai extends View {
     cx.notify();
   }
 
-  // Every write goes through here, one at a time; the view then reloads so drafts show as the server has them.
-  mutate(cx, work, done) {
-    if (this.busy || !this.current) return;
-    this.busy = true;
+  // Reads the review again after its write went through but the read after it didn't.
+  retryView(cx) {
     this.notice = null;
-    cx.notify();
-    const target = this.current;
     cx.spawn(async (cx) => {
       try {
-        await work(target, cx);
-        done?.();
         await this.reloadView(cx);
       } catch (e) {
         this.notice = e.message;
       }
-      this.busy = false;
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  // Every write goes through here, one at a time; the view then reloads so drafts show as the server has them.
+  // moves: the write takes the review to a new patchset or head, so any view loaded before it ends is out of date.
+  mutate(cx, work, done, { moves = false } = {}) {
+    if (this.busy || !this.current) return;
+    const mine = (this.busy = {});
+    this.notice = null;
+    cx.notify();
+    const target = this.current;
+    // What follows the write is for the load it started under: a review or patchset chosen meanwhile has its own load,
+    // which a reset or reload here would undo or leave without live updates.
+    const generation = this.loadGeneration;
+    cx.spawn(async (cx) => {
+      try {
+        await work(target, cx);
+        if (moves && sameReview(this.current, target)) this.awaitingView = true;
+        if (generation === this.loadGeneration && sameReview(this.current, target)) {
+          done?.();
+          await this.reloadView(cx);
+        } else if (moves && sameReview(this.current, target)) {
+          await this.reloadView(cx);
+        }
+      } catch (e) {
+        this.notice = e.message;
+      }
+      if (this.busy === mine) this.busy = null;
       this.bump();
       cx.notify();
     });
@@ -657,11 +814,11 @@ export default class Bunkai extends View {
     this.mutate(cx, (target) => kata.refreshReview(target.repo, target.review), () => {
       this.patchset = null;
       this.compare = null;
-    });
+    }, { moves: true });
   }
 
-  async sessionId(target) {
-    const existing = this.view?.drafts?.session;
+  // existing: the draft session read before any await, so a review opened meanwhile can't lend its own.
+  async sessionId(target, existing = this.view?.drafts?.session) {
     if (existing && existing.status === "draft") return existing.session_id;
     const session = await kata.startSession(target.repo, target.review);
     return session.session_id;
@@ -716,8 +873,17 @@ export default class Bunkai extends View {
     const items = this.menuItems(row);
     if (!items.length) return;
     // Which half of a split row was pressed, for "Comment on this line".
-    const half = (event?.local_position?.x ?? 0) < (event?.bounds?.width ?? this.diffWidth) / 2 ? "left" : "right";
+    const half = (event?.local_position?.x ?? 0) < (event?.bounds?.width ?? this.diffWidth * zoom()) / 2 ? "left" : "right";
     openOverlay({ mod: MOD, kind: "popup", width: 220, height: items.length * 28 + 12, props: { menu: { pane: this.pane, key, half, items } } });
+    this.menuOpen = true;
+  }
+
+  // Publish's switches, ticked when on.
+  openPublishMenu() {
+    if (!this.pane) return;
+    const items = [["opt-tell", "Tell agents", this.tellAgents]];
+    if (this.view?.manifest.github_pr) items.push(["opt-github", "Post to GitHub", this.postToGithub]);
+    openOverlay({ mod: MOD, kind: "popup", width: 200, height: items.length * 28 + 12, props: { menu: { pane: this.pane, key: null, half: null, items } } });
     this.menuOpen = true;
   }
 
@@ -737,6 +903,12 @@ export default class Bunkai extends View {
   }
 
   runMenu({ action, key, half }, cx) {
+    if (action === "opt-tell" || action === "opt-github") {
+      if (action === "opt-tell") this.tellAgents = !this.tellAgents;
+      else this.postToGithub = !this.postToGithub;
+      cx.notify();
+      return;
+    }
     const row = this.rows[this.rowIndex.get(key)];
     if (!row) return;
     const thread = row.thread;
@@ -791,12 +963,13 @@ export default class Bunkai extends View {
     const t = theme();
     const { pane, key, half, items } = this.menu;
     return v_flex().id("bunkai-menu").size_full().p(6).gap(2).bg(t.popover).text_color(t.foreground).text_size(13)
-      .children(items.map(([action, label]) => div().id(`menu-${action}`).h(26).flex_none().px(10).flex().items_center().rounded(6).cursor_pointer()
+      .children(items.map(([action, label, checked]) => div().id(`menu-${action}`).h(26).flex_none().px(10).gap(6).flex().items_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(() => {
           setShared(MENU, { pane, key, half, action, id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` });
           closeOverlay(props().overlay);
         })
+        .when(checked !== undefined, (e) => e.child(div().w(14).flex_none().text_color(t.accent).child(checked ? "✓" : "")))
         .child(label)));
   }
 
@@ -839,9 +1012,48 @@ export default class Bunkai extends View {
       if (label === before.get(address)) continue;
       const check = checkLabel(label, null, null);
       if (check.kind !== "ok" || this.openHere.has(reviewLabel(check.repo, check.review))) continue;
-      this.afterRender(cx, (cx) => this.choose(check.repo, check.review, cx));
+      this.afterRender(cx, (cx) => this.choose(check.repo, check.review, cx, { quiet: true }));
       return;
     }
+  }
+
+  // The tab of another pane in this space that has the review, read under the state lock.
+  async ownerOf(repo, review) {
+    let tab = null;
+    await updateState((state) => {
+      const other = Object.entries(state.panes)
+        .find(([pane, record]) => pane !== this.pane && record.space === this.space && sameReview(record.review, { repo, review }));
+      tab = other?.[1].tab ?? null;
+    });
+    return tab;
+  }
+
+  // Under the lock `bunkai open` uses: { taken: true } once recorded here, else { taken: false, tab } of the owner.
+  // still: checked inside the locked write, so a request overtaken meanwhile records nothing.
+  async takeHere(repo, review, still = () => true) {
+    const claimKey = `${this.space} ${repo}/${review}`;
+    // Liveness can't be checked under the lock (no awaits there), so a claim seen dead now is skipped if it's still that one.
+    const seen = (await readState()).state.opening?.[claimKey];
+    const dead = seen?.pid && !(await processRunning(seen.pid)) ? seen.token : null;
+    let result = null;
+    await updateState((state) => {
+      const wanted = { repo, review };
+      const other = Object.entries(state.panes)
+        .find(([pane, record]) => pane !== this.pane && record.space === this.space && sameReview(record.review, wanted));
+      const claim = state.opening?.[claimKey];
+      if (claim && dead && claim.token === dead) delete state.opening[claimKey];
+      if (!still()) result = { taken: false, superseded: true };
+      else if (other) result = { taken: false, tab: other[1].tab };
+      // The pane `bunkai open` is making names itself in the claim, so it alone gets through.
+      else if (state.opening?.[claimKey] && state.opening[claimKey].key !== this.key) {
+        result = { taken: false, tab: null };
+      }
+      else {
+        state.panes[this.pane] = { key: this.key, space: this.space, tab: this.tab, review: wanted };
+        result = { taken: true };
+      }
+    });
+    return result;
   }
 
   async openReviewsInSpace() {
@@ -864,6 +1076,8 @@ export default class Bunkai extends View {
         await moveAgent(cx, agent.address, space, tab);
       } catch (e) {
         this.notice = `Couldn't move ${agent.address}: ${e.message}`;
+        await new Promise((resolve) => cx.timer.after(5000, () => resolve()));
+        this.reconciled = null;
       }
       this.moving.delete(agent.address);
       cx.notify();
@@ -978,7 +1192,8 @@ export default class Bunkai extends View {
         const repo = this.repos.find((r) => r.name === target.repo);
         if (!repo) throw new Error(`No kata repo ${target.repo}`);
         g.root = repoRoot(repo);
-        g.repo ??= await githubRepo(g.root);
+        const pr = manifest.github_pr;
+        g.repo ??= await githubRepo(g.root, pr ? `${pr.owner}/${pr.repo}` : null);
         const prs = await findPullRequests(g.repo, manifest, review.commits, (g.prs ?? []).map((p) => p.number));
         if (!live()) return;
         g.prs = prs;
@@ -988,7 +1203,6 @@ export default class Bunkai extends View {
         g.error = `GitHub: ${e.message}`;
       }
       g.loading = false;
-      this.resumeCleanup(cx);
       cx.notify();
       const settling = (g.prs ?? []).some((p) => p.state === "OPEN"
         && (checksState(p) === "pending" || p.mergeable === "UNKNOWN" || p.mergeStateStatus === "UNKNOWN"));
@@ -1010,12 +1224,30 @@ export default class Bunkai extends View {
     });
   }
 
+  // The review's PR branches, to the remote the PR is on; jj leaves any that haven't moved.
+  pushBranches(branches, cx) {
+    const g = this.github;
+    if (g.pushing || !g.root || !g.repo?.remote) return;
+    g.pushing = true;
+    g.note = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const args = ["git", "push", "--remote", g.repo.remote, ...branches.flatMap((b) => ["--bookmark", b])];
+      const result = await exec("jj", args, { cwd: g.root, timeout: 120000 }).catch((e) => ({ code: 1, stderr: String(e.message ?? e) }));
+      g.pushing = false;
+      if (result.code !== 0) g.note = `Push failed: ${(result.stderr || result.stdout || "").split("\n").filter((l) => l.trim() && !l.startsWith("Hint")).pop() ?? ""}`;
+      if (this.github === g) this.refreshGithub(cx);
+      cx.notify();
+    });
+  }
+
   // Asks once, then merges, then hands the local tidy-up to an agent.
   mergePr(pr, cx) {
     const g = this.github;
-    if (g.merging) return;
-    if (g.confirm !== pr.number) {
-      g.confirm = pr.number;
+    if (g.merging || this.mergeViewBlocked()) return;
+    // The confirmation is for the head and base shown: if a refresh brings new ones, they have to be confirmed again.
+    if (!confirming(g, pr)) {
+      g.confirm = { number: pr.number, head: pr.headRefOid, base: pr.baseRefName };
       cx.notify();
       return;
     }
@@ -1023,18 +1255,32 @@ export default class Bunkai extends View {
     g.merging = pr.number;
     g.note = null;
     const target = this.current;
+    // Taken now, with the head that was confirmed: a live update during the merge can replace g.review.
+    const info = { repo: g.repo, pr, root: g.root, tipChange: g.review.tipChange, target };
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        // GitHub's PR now, against what was confirmed: gh refuses a moved head itself, but takes any base.
+        const now = await pullRequest(g.repo, pr.number);
+        if (now.headRefOid !== pr.headRefOid || now.baseRefName !== pr.baseRefName) {
+          g.note = `#${pr.number} changed on GitHub since you confirmed it (now ${now.headRefName} → ${now.baseRefName}): look again`;
+          g.merging = null;
+          cx.notify();
+          if (this.github === g) this.refreshGithub(cx);
+          return;
+        }
         // The head checked against the review just now; gh refuses if the branch moved since.
         await mergePullRequest(g.repo, pr, pr.headRefOid);
-        // Until the refresh below lands, the row would otherwise show the open PR's Merge button again.
-        pr.state = "MERGED";
-        g.note = `Merged #${pr.number} into ${g.repo.base}`;
-        try {
-          await this.handOffCleanup({ repo: g.repo, pr, root: g.root, tipChange: g.review.tipChange, target }, cx);
-        } catch (e) {
-          g.cleanup = { state: "failed", text: e.message };
+        // gh also succeeds when a merge queue takes the PR, before anything is merged: tidy up only once it is. The merge
+        // went through either way, so a failed look at its state is waited out like a queue, not called a failed merge.
+        const state = await pullRequestState(g.repo, pr.number).catch(() => null);
+        if (state === "MERGED") {
+          await this.merged(info, g, cx);
+        } else {
+          g.note = state
+            ? `#${pr.number} is queued to merge into ${g.repo.base}; the local tidy-up waits for it`
+            : `Merge of #${pr.number} sent; the local tidy-up waits for GitHub to confirm it`;
+          this.awaitMerge(info, g, cx);
         }
       } catch (e) {
         g.note = `Couldn't merge #${pr.number}: ${e.message}`;
@@ -1045,79 +1291,79 @@ export default class Bunkai extends View {
     });
   }
 
-  // The review's agent tidies up if it has one (it's in the repo already, so nobody else edits beside it); else a
-  // background Claude Code does, and is removed when it finishes. Without jj, or with neither, the person is told.
-  async handOffCleanup(info, cx) {
-    const g = this.github;
+  // The review's agent tidies up if it has one (it's in the repo already, so nobody else edits beside it); otherwise,
+  // or without jj, the person is told what to run.
+  async merged(info, g, cx) {
+    // Until the refresh after the merge lands, the row would otherwise show the open PR's Merge button again.
+    info.pr.state = "MERGED";
+    // gh can't hold a merge to the confirmed base: a retarget after the last look still moves it. The tidy-up assumes
+    // that base, so it runs only once GitHub shows the PR merged there.
+    const now = await pullRequest(info.repo, info.pr.number).catch(() => null);
+    const base = now?.baseRefName ?? null;
+    if (base !== info.pr.baseRefName || now.headRefOid !== info.pr.headRefOid) {
+      g.note = !now
+        ? `Merged #${info.pr.number}, but couldn't check where`
+        : base !== info.pr.baseRefName
+          ? `Merged #${info.pr.number} into ${base}, not ${info.pr.baseRefName} as confirmed`
+          : `#${info.pr.number} merged at ${now.headRefOid.slice(0, 8)}, not the head you confirmed`;
+      g.cleanup = { state: "skipped", text: "the local repo was left as it was; tidy it up by hand" };
+      return;
+    }
+    g.note = `Merged #${info.pr.number} into ${base}`;
+    try {
+      await this.handOffCleanup(info, g, cx);
+    } catch (e) {
+      g.cleanup = { state: "failed", text: e.message };
+    }
+  }
+
+  // A queued PR is looked at every so often until GitHub merges or drops it; only a merge starts the tidy-up.
+  awaitMerge(info, g, cx) {
+    cx.spawn(async (cx) => {
+      const deadline = Date.now() + MERGE_QUEUE_LIMIT_MS;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => cx.timer.after(GITHUB_RECHECK_MS, () => resolve()));
+        const state = await pullRequestState(g.repo, info.pr.number).catch(() => null);
+        if (state === "MERGED") {
+          await this.merged(info, g, cx);
+          break;
+        }
+        if (state === "CLOSED") {
+          g.note = `#${info.pr.number} was closed without merging; the local repo was left as it was`;
+          break;
+        }
+      }
+      cx.notify();
+      if (this.github === g) this.refreshGithub(cx);
+    });
+  }
+
+  // Everything here is the merged review's (info.target, its GitHub state g), not the pane's: the pane may show another
+  // review by the time the merge finishes.
+  async handOffCleanup(info, g, cx) {
     if (!(await hasCommand("jj"))) {
       g.cleanup = { state: "skipped", text: "jj isn't installed here, so the local repo was left as it was" };
       return;
     }
-    const agents = this.agentsOnReview();
+    // The steps name the jj remote the PR was merged on; with none matching the repo, they'd rebase onto the wrong one.
+    if (!info.repo.remote) {
+      g.cleanup = { state: "skipped", text: `no single jj remote in ${info.root} is ${info.repo.slug}; tidy it up by hand` };
+      return;
+    }
+    const agents = this.agentsOnReview(info.target);
     if (agents.length) {
-      await this.messageAgents([agents[0]], cleanupTask({ ...info, background: false }), cx);
-      g.cleanup = { state: "told", address: agents[0] };
+      // Left in its inbox (sent or queued) counts as handed off; a note that couldn't be left falls back to the person.
+      const { failed } = await this.messageAgents([agents[0]], cleanupTask(info), cx, info.target);
+      g.cleanup = failed.length
+        ? { state: "failed", text: `couldn't leave ${agents[0]} the note: run jj git fetch in ${info.root} and tidy up by hand` }
+        : { state: "told", address: agents[0] };
       return;
     }
-    const name = cleanupName(info.target.repo, info.target.review);
-    const existing = await findTerminal(name);
-    if (existing?.state === "live") {
-      g.cleanup = { state: "running", address: existing.address };
-      this.watchCleanup(existing.address, cx);
-      return;
-    }
-    if (existing) await removeTerminal(existing.address);
-    if (!(await hasCommand("claude"))) {
-      g.cleanup = { state: "skipped", text: `run jj git fetch in ${info.root} to bring the merge into your local repo` };
-      return;
-    }
-    const address = await startCleanupAgent(name, info.root, cleanupTask({ ...info, background: true }));
-    g.cleanup = { state: "running", address };
-    this.watchCleanup(address, cx);
-  }
-
-  // A tidy-up started by another copy, or before a reload, is picked up again.
-  resumeCleanup(cx) {
-    const g = this.github;
-    if (g.watching || g.cleanup || !this.current) return;
-    const name = cleanupName(this.current.repo, this.current.review);
-    cx.spawn(async (cx) => {
-      const terminal = await findTerminal(name);
-      if (!terminal || this.github !== g || g.watching || g.cleanup) return;
-      g.cleanup = { state: "running", address: terminal.address };
-      this.watchCleanup(terminal.address, cx);
-      cx.notify();
-    });
-  }
-
-  watchCleanup(address, cx) {
-    const g = this.github;
-    if (g.watching === address) return;
-    g.watching = address;
-    cx.spawn(async (cx) => {
-      const deadline = Date.now() + CLEANUP_LIMIT_MS;
-      for (;;) {
-        await new Promise((resolve) => cx.timer.after(CLEANUP_POLL_MS, () => resolve()));
-        let outcome = null;
-        try {
-          outcome = await cleanupOutcome(address);
-        } catch (e) {
-          g.cleanup = { state: "failed", text: e.message };
-          break;
-        }
-        if (outcome) {
-          g.cleanup = { state: outcome.done ? "done" : "blocked", text: outcome.text };
-          break;
-        }
-        if (Date.now() > deadline) {
-          g.cleanup = { state: "blocked", text: `still running after ${CLEANUP_LIMIT_MS / 60000} minutes, so it was stopped` };
-          break;
-        }
-      }
-      await removeTerminal(address);
-      g.watching = null;
-      cx.notify();
-    });
+    // With no agent on the review, the person tidies up: the pane says how.
+    g.cleanup = {
+      state: "skipped",
+      text: `no agent is on this review: run jj git fetch in ${info.root}, then rebase what's left of ${info.pr.headRefName} onto ${info.repo.base}`,
+    };
   }
 
   // ---- Navigation ----------------------------------------------------------
@@ -1266,11 +1512,20 @@ export default class Bunkai extends View {
     return open || recent;
   }
 
+  retryFile(path, cx) {
+    if (!this.current || this.scope || !this.changes.get(path)?.error) return;
+    this.changes.delete(path);
+    this.bump();
+    this.fetchDiffs(this.current, cx);
+    cx.notify();
+  }
+
   clickRow(key, cx) {
     if (this.closingMenu()) return;
     const row = this.rows[this.rowIndex.get(key)];
     if (!row) return;
     if (row.kind === "file") this.toggleFile(row.file, cx);
+    else if (row.kind === "note" && row.error) this.retryFile(row.file, cx);
     else if (row.kind === "line") this.clickUnified(row, cx);
     else if (row.kind === "split") this.clickSplit(row, cx);
     else if (row.kind === "thread") this.clickCard(row, key, cx);
@@ -1303,7 +1558,11 @@ export default class Bunkai extends View {
       return;
     }
     const open = this.composer;
-    if (this.shiftPressed && this.drawer === "compose" && open?.kind === "line" && !open.editing && open.file === file && open.side === side) {
+    // Shift-click extends the open range only if it's numbered against the same endpoint: after switching commits a
+    // line number means something else, so a new comment starts there instead.
+    const sameEndpoint = open?.anchor?.anchor_commit_id === this.anchor(side).anchor_commit_id;
+    if (this.shiftPressed && this.drawer === "compose" && open?.kind === "line" && !open.editing && open.file === file && open.side === side
+      && sameEndpoint) {
       open.start = Math.min(open.from, line);
       open.end = Math.max(open.from, line);
     } else {
@@ -1320,6 +1579,8 @@ export default class Bunkai extends View {
     if (!keep) onCommandEnter(input, (cx) => this.saveComposer(cx));
     this.composer = {
       ...target,
+      // The endpoint the lines are numbered against, fixed now: the commit shown can change before the draft is saved.
+      anchor: draft ? null : this.anchor(target.kind === "line" ? target.side : "tip"),
       editing: draft?.comment_id ?? null,
       original: draft,
       flag: draft?.flag ?? this.composer?.flag ?? "must-do",
@@ -1405,12 +1666,16 @@ export default class Bunkai extends View {
   saveComposer(cx) {
     const open = this.composer;
     if (!open || this.busy) return;
-    const body = open.input.value().trim();
+    const sent = open.input.value();
+    const body = sent.trim();
     if (!body) {
       open.error = "Write something first";
       cx.notify();
       return;
     }
+    // What's saved is fixed now, before awaiting anything: a click while the session starts can't change it.
+    const lines = open.kind === "line" ? { start: open.start, end: open.end } : null;
+    const flag = open.flag;
     this.mutate(cx, async (target) => {
       if (open.editing) {
         const d = open.original;
@@ -1422,22 +1687,23 @@ export default class Bunkai extends View {
           lines: d.lines,
           columns: d.columns,
           review_wide: d.review_wide,
-          flag: open.flag,
+          flag,
           body,
         });
         return;
       }
-      const session = await this.sessionId(target);
-      const input = { ...this.anchor(open.kind === "line" ? open.side : "tip"), file: open.file, flag: open.flag, body };
-      if (open.kind === "line") {
+      const input = { ...open.anchor, file: open.file, flag, body };
+      if (lines) {
         input.side = open.side;
-        input.lines = { start: open.start, end: open.end };
+        input.lines = lines;
       }
+      const session = await this.sessionId(target);
       await kata.createComment(target.repo, target.review, session, input);
     }, () => {
-      if (this.composer === open) {
+      // Text typed while the save ran isn't in it, even a new line: the composer then stays open with that text.
+      if (this.composer === open && open.input.value() === sent) {
         this.composer = null;
-        this.closeDrawerState();
+        if (this.drawer === "compose") this.drawer = null;
       }
     });
   }
@@ -1445,13 +1711,14 @@ export default class Bunkai extends View {
   // A reply, a resolution, or both: one draft response, published with the rest of the session.
   respond(commentId, action, cx) {
     const input = this.replying === commentId ? this.replyInput : null;
-    const body = input?.value().trim() ?? "";
+    const sent = input?.value() ?? "";
+    const body = sent.trim();
     if (action === "comment" && !body) return;
     this.mutate(cx, async (target) => {
       const session = await this.sessionId(target);
       await kata.createResponse(target.repo, target.review, session, { in_reply_to: commentId, action, body: body || undefined });
     }, () => {
-      if (input && this.replyInput === input) this.stopReply(null);
+      if (input && this.replyInput === input && input.value() === sent) this.stopReply(null);
     });
   }
 
@@ -1466,21 +1733,26 @@ export default class Bunkai extends View {
   // REQUEST_CHANGES). reimport answers "PR changed on GitHub": fetch the PR's new head first, then publish.
   publish(cx, { event = "COMMENT", body = null, reimport = false } = {}) {
     const pr = this.view?.manifest.github_pr ?? null;
-    const session = this.view?.drafts?.session;
-    if (!session && !pr) return;
+    // null, not undefined, when there's none: undefined would let sessionId fall back to whatever view is shown later.
+    const session = this.view?.drafts?.session ?? null;
+    // Verdicts are GitHub's; plain drafts go there only while Post to GitHub is on.
+    const toGithub = Boolean(pr) && (this.postToGithub || event !== "COMMENT" || reimport);
+    if (!session && !toGithub) return;
+    if (this.sessionBlocked() || (event !== "COMMENT" && this.verdictBlocked())) return;
     const published = publishedSummary(this.view.drafts);
     // Resolutions alone give an agent nothing to address, so they don't interrupt it.
     const tell = this.tellAgents && published ? this.agentsOnReview() : [];
     this.told = null;
     this.drift = null;
     this.mutate(cx, async (target, cx) => {
-      if (pr) {
+      if (toGithub) {
         if (reimport) await kata.importGithubPr(pr.html_url);
         try {
-          await kata.publishToGithub(target.repo, target.review, await this.sessionId(target), event, body);
+          await kata.publishToGithub(target.repo, target.review, await this.sessionId(target, session), event, body);
         } catch (e) {
           if (e.kind !== "head_drift") throw e;
-          this.drift = { event, body, message: e.message };
+          // Kept with the review it's for: a reply landing after another review was opened mustn't offer it there.
+          if (sameReview(this.current, target)) this.drift = { event, body, message: e.message, target };
           return;
         }
       } else {
@@ -1489,11 +1761,12 @@ export default class Bunkai extends View {
       await this.tellAgentsAbout(target, published, tell, cx);
     }, () => {
       this.confirmDiscard = false;
-    });
+    }, { moves: reimport });
   }
 
   // GitHub asks for a reason with Request changes: the first press opens a field for it, the next sends it.
   requestChanges(cx) {
+    if (this.verdictBlocked()) return;
     if (!this.requesting) {
       this.requesting = true;
       this.focusSoon(this.verdictInput, cx);
@@ -1511,11 +1784,28 @@ export default class Bunkai extends View {
     this.publish(cx, { event: "REQUEST_CHANGES", body });
   }
 
+  // An approval or change request is for the code it was made on: bring in the moved head and let it be read first.
+  reimportForVerdict(cx) {
+    const pr = this.view?.manifest.github_pr;
+    if (!pr) return;
+    this.drift = null;
+    this.mutate(cx, () => kata.importGithubPr(pr.html_url), () => {
+      this.notice = "New PR head is in: read it, then send again";
+    }, { moves: true });
+  }
+
+  // A reason typed for one review's PR must not go to the next one opened here.
+  clearVerdict() {
+    this.requesting = false;
+    this.verdictInput.set_value("");
+    this.postToGithub = true;
+  }
+
   // Brings in the PR's new comments and head from GitHub; kata skips what it already imported.
   refreshFromGithub(cx) {
     const pr = this.view?.manifest.github_pr;
     if (!pr) return;
-    this.mutate(cx, () => kata.importGithubPr(pr.html_url));
+    this.mutate(cx, () => kata.importGithubPr(pr.html_url), null, { moves: true });
   }
 
   renderPrBar(pr, drafts, t) {
@@ -1523,6 +1813,8 @@ export default class Bunkai extends View {
     // The GitHub section looks the PR up; a merged or closed one takes no verdict.
     const state = (this.github.prs ?? []).find((p) => p.number === pr.number)?.state ?? "OPEN";
     const open = state === "OPEN";
+    const blocked = this.verdictBlocked();
+    const verdicts = open && !blocked;
     return v_flex().flex_none().px(14).py(6).gap(6).border_b(1).border_color(t.border)
       .child(h_flex().gap(8).items_center()
         .child(div().flex_none().text_color(t.dim).child("GitHub"))
@@ -1532,7 +1824,8 @@ export default class Bunkai extends View {
         }, t))
         .child(button("pr-bar-refresh", "Refresh from GitHub", (cx) => this.refreshFromGithub(cx), t))
         .when(!open, (e) => e.child(chip(state === "MERGED" ? "Merged" : "Closed", state === "MERGED" ? t.ansi5 : t.ansi1, t)))
-        .when(open, (e) => e.child(button("pr-bar-request", this.requesting ? "Cancel" : withDrafts("request changes"), (cx) => {
+        .when(open && !verdicts, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(blocked)))
+        .when(verdicts, (e) => e.child(button("pr-bar-request", this.requesting ? "Cancel" : withDrafts("request changes"), (cx) => {
           if (this.requesting) {
             this.requesting = false;
             cx.notify();
@@ -1540,16 +1833,60 @@ export default class Bunkai extends View {
             this.requestChanges(cx);
           }
         }, t)))
-        .when(open, (e) => e.child(button("pr-bar-approve", withDrafts("approve"), (cx) => this.publish(cx, { event: "APPROVE" }), t, true))))
-      .when(open && this.requesting, (e) => e.child(h_flex().gap(8).items_center()
+        .when(verdicts, (e) => e.child(button("pr-bar-approve", withDrafts("approve"), (cx) => this.publish(cx, { event: "APPROVE" }), t, true))))
+      .when(verdicts && this.requesting, (e) => e.child(h_flex().gap(8).items_center()
         .child(div().flex_1().min_w(0).h(28).child(Input.new(this.verdictInput).h_full().text_size(12)))
         .child(button("pr-bar-send", "Request changes", (cx) => this.requestChanges(cx), t, true))));
   }
 
-  agentsOnReview() {
-    if (!this.space || !this.current) return [];
+  // Publish and its ▾, which opens the switches. Shown greyed out with nothing to publish, so they can be set first.
+  renderPublish(enabled, drafts, imported, t) {
+    const where = imported && this.postToGithub ? " to GitHub" : "";
+    const label = drafts > 0 ? `Publish ${drafts}${where}` : `Publish${where}`;
+    return h_flex().flex_none().h(26).rounded(6).text_size(12)
+      .when(enabled, (e) => e.bg(t.solid).text_color(t.solid_foreground))
+      .when(!enabled, (e) => e.border_1().border_color(t.border).text_color(t.dim))
+      .child(div().id("review-publish").h_full().px(10).flex().items_center()
+        .when(enabled, (e) => e.cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.publish(cx)))
+        .child(label))
+      .child(div().id("review-publish-options").h_full().px(8).flex().items_center().cursor_pointer()
+        .border_l(1).border_color(enabled ? t.solid_foreground : t.border)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click(() => {
+          if (!this.closingMenu()) this.openPublishMenu();
+        })
+        .child("▾"));
+  }
+
+  // The drafts a Discard click was for: the confirmation counts only while they're the ones shown.
+  draftsSnapshot() {
+    const d = this.view?.drafts;
+    return JSON.stringify([d?.session?.session_id ?? null, d?.comments ?? [], d?.responses ?? []]);
+  }
+
+  confirmingDiscard() {
+    return this.confirmDiscard === this.draftsSnapshot();
+  }
+
+  // Asks once ("Discard 3?"), then throws the draft session away.
+  discard(cx) {
+    const session = this.view?.drafts?.session;
+    if (!session || this.sessionBlocked()) return;
+    if (!this.confirmingDiscard()) {
+      this.confirmDiscard = this.draftsSnapshot();
+      cx.notify();
+      return;
+    }
+    this.confirmDiscard = false;
+    this.mutate(cx, (target) => kata.discardSession(target.repo, target.review, session.session_id));
+  }
+
+  agentsOnReview(review = this.current) {
+    if (!this.space || !review) return [];
     const labels = labelsByAgent();
-    const mine = reviewKey(this.current.repo, this.current.review);
+    const mine = reviewKey(review.repo, review.review);
     return agentsInSpace(this.space).filter((a) => labels.get(a.address) === mine).map((a) => a.address);
   }
 
@@ -1560,9 +1897,9 @@ export default class Bunkai extends View {
   }
 
   // Leaves the note in each agent's inbox. One running bunkai wait gets it at once; the rest when they next run bunkai.
-  async messageAgents(addresses, text, _cx) {
-    if (!addresses.length) return;
-    const review = this.current ? reviewKey(this.current.repo, this.current.review) : null;
+  async messageAgents(addresses, text, _cx, about = this.current) {
+    if (!addresses.length) return { sent: [], queued: [], failed: [] };
+    const review = about ? reviewKey(about.repo, about.review) : null;
     const sent = [];
     const queued = [];
     const failed = [];
@@ -1580,12 +1917,14 @@ export default class Bunkai extends View {
     if (queued.length) parts.push(`Queued for ${queued.join(", ")} until it runs bunkai`);
     this.told = parts.length ? parts.join(" · ") : null;
     this.notice = failed.length ? `Couldn't leave a message for ${failed.join(", ")}` : null;
+    return { sent, queued, failed };
   }
 
   // ---- Picker --------------------------------------------------------------
 
   // Close review: the pane stays, empty, and the review leaves this space's open reviews.
   closeReview(cx) {
+    this.clearVerdict();
     this.current = null;
     this.listening += 1;
     this.resetReview();
@@ -1616,17 +1955,17 @@ export default class Bunkai extends View {
       return;
     }
     this.confirmDelete = false;
-    this.busy = true;
+    const mine = (this.busy = {});
     this.notice = null;
     const target = this.current;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         await kata.deleteReview(target.repo, target.review);
-        this.busy = false;
+        if (this.busy === mine) this.busy = null;
         if (sameReview(this.current, target)) this.closeReview(cx);
       } catch (e) {
-        this.busy = false;
+        if (this.busy === mine) this.busy = null;
         this.notice = e.message;
       }
       cx.notify();
@@ -1637,6 +1976,7 @@ export default class Bunkai extends View {
     this.mode = "picker";
     this.picking = purpose;
     this.choosingRepo = false;
+    this.error = null;
     cx.spawn(async (cx) => {
       this.githubStatus = await kata.githubStatus().catch(() => null);
       cx.notify();
@@ -1653,7 +1993,6 @@ export default class Bunkai extends View {
         );
         if (!this.repo) this.repo = this.defaultRepo();
         if (this.repo) await this.loadReviews(this.repo, cx);
-        this.error = null;
       } catch (e) {
         this.fail(e, cx);
       }
@@ -1689,28 +2028,59 @@ export default class Bunkai extends View {
     cx.notify();
   }
 
-  choose(repo, number, cx) {
+  // quiet: an assignment, not the person's pick, so a review open elsewhere doesn't move their view.
+  choose(repo, number, cx, { quiet = false } = {}) {
     if (sameReview(this.current, { repo, review: number })) {
       this.back(cx);
       return;
     }
     const open = this.openHere.get(reviewLabel(repo, number));
     if (open && open.pane !== this.pane) {
+      if (quiet) return;
       run("tab.select", { id: open.tab });
       if (this.picking === "other") this.back(cx);
       return;
     }
     if (this.picking === "other") {
-      run("tab.new", { space: this.space ?? undefined, mod: MOD, props: { key: newKey(), repo, review: number }, focus: true });
       this.back(cx);
+      cx.spawn(async (cx) => {
+        const owner = await this.ownerOf(repo, number).catch(() => null);
+        if (owner) run("tab.select", { id: owner });
+        else run("tab.new", { space: this.space ?? undefined, mod: MOD, props: { key: newKey(), repo, review: number }, focus: true });
+        cx.notify();
+      });
       return;
     }
-    this.current = { repo, review: number };
+    // openHere was read when the picker opened; another pane may have taken the review since.
+    const before = this.current;
+    const request = (this.pickRequest = {});
+    const still = () => this.pickRequest === request && (before ? sameReview(this.current, before) : !this.current) && this.mode === "picker";
     cx.spawn(async (cx) => {
+      const attempt = () => this.takeHere(repo, number, still).catch((e) => ({ taken: false, error: e }));
+      let owner = await attempt();
+      // Being opened by `bunkai open`: its tab shows up in state within a few seconds.
+      for (let i = 0; i < 25 && !owner.taken && !owner.tab && !owner.error && !owner.superseded; i++) {
+        await new Promise((resolve) => cx.timer.after(200, () => resolve()));
+        owner = await attempt();
+      }
+      if (!still()) return;
+      if (!owner.taken) {
+        if (owner.error && !quiet) this.pickerNotice = `Couldn't open ${reviewLabel(repo, number)}: ${owner.error.message ?? owner.error}`;
+        else if (owner.tab && !quiet) run("tab.select", { id: owner.tab });
+        cx.notify();
+        return;
+      }
+      this.pickerNotice = null;
+      // A patchset picked on another review may not exist on this one; a reload of the same review keeps it.
+      this.patchset = null;
+      this.compare = null;
+      this.choosingPatchset = false;
+      this.clearVerdict();
+      this.current = { repo, review: number };
+      this.load(cx);
       await this.persist().catch(() => {});
       cx.notify();
     });
-    this.load(cx);
   }
 
   // Kata fetches the PR into the workspace whose remote matches and makes (or refreshes) its review, then it opens.
@@ -1800,8 +2170,8 @@ export default class Bunkai extends View {
     else body = this.renderReview(t);
     return v_flex().id("bunkai").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => {
-        if (Math.abs(size.width - this.width) > 1) {
-          this.width = size.width;
+        if (Math.abs(size.width / zoom() - this.width) > 1) {
+          this.width = size.width / zoom();
           cx.notify();
         }
       })
@@ -1855,6 +2225,9 @@ export default class Bunkai extends View {
           .child(div().flex_1().min_w(0).h(28).child(Input.new(this.importInput).h_full().text_size(12)))
           .child(this.importing ? busy("Importing…", t) : button("picker-import", "Import", (cx) => this.importPr(cx), t, true)))
         .when(Boolean(this.importError), (e) => e.child(div().text_size(11).text_color(t.ansi1).child(this.importError)));
+    const notice = this.pickerNotice
+      ? div().flex_none().px(14).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(this.pickerNotice)
+      : null;
     let list;
     if (this.error && this.offline) {
       list = this.renderSetup(t, (cx) => this.openPicker(this.picking, cx));
@@ -1901,6 +2274,7 @@ export default class Bunkai extends View {
     return v_flex().flex_1().min_h(0)
       .child(header)
       .when(Boolean(importRow), (e) => e.child(importRow))
+      .when(Boolean(notice), (e) => e.child(notice))
       .child(repoRow)
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("picker-list").absolute().inset_0().overflow_y_scroll().children(Array.isArray(list) ? list : [list]))
@@ -1934,25 +2308,23 @@ export default class Bunkai extends View {
         cx.notify();
       }, t))
       .when(Boolean(m.archived_at), (e) => e.child(chip("Archived", null, t)))
-      .when(this.busy, (e) => e.child(chip("Saving…", null, t)))
+      .when(Boolean(this.busy), (e) => e.child(chip("Saving…", null, t)))
       .when(Boolean(this.notice), (e) => e.child(div().max_w(260).truncate().text_size(11).text_color(t.ansi1).child(this.notice)))
-      .when(view.is_stale, (e) => e.child(button("review-patchset", "New patchset", (cx) => this.newPatchset(cx), t)))
+      .when(view.is_stale && !this.awaitingView, (e) => e.child(button("review-patchset", "New patchset", (cx) => this.newPatchset(cx), t)))
+      .when(Boolean(this.awaitingView) && !this.busy, (e) => e.child(button("review-reload", "Reload", (cx) => this.retryView(cx), t, true)))
       .child(button("review-open", "Open review", (cx) => this.openPicker("other", cx), t))
       .child(button("review-close", "Close review", (cx) => this.closeReview(cx), t))
       .child(button("review-settings-open", "Settings", () => openSettings(), t))
       .when(Boolean(this.told) && drafts === 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(this.told)))
-      .when(drafts > 0, (e) => e
-        .child(button("review-discard", this.confirmDiscard ? `Discard ${drafts}?` : "Discard", (cx) => this.discard(cx), t))
-        .child(toggleSwitch("review-tell", "Tell agents", this.tellAgents, (cx) => {
-          this.tellAgents = !this.tellAgents;
-          cx.notify();
-        }, t))
-        .child(button("review-publish", m.github_pr ? `Publish ${drafts} to GitHub` : `Publish ${drafts}`,
-          (cx) => this.publish(cx), t, true)))
-      .when(Boolean(this.drift), (e) => e
+      .when(drafts > 0 && Boolean(this.sessionBlocked()), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`Publish from ${this.sessionBlocked()}`)))
+      .when(drafts > 0 && !this.sessionBlocked(), (e) => e
+        .child(button("review-discard", this.confirmingDiscard() ? `Discard ${drafts}?` : "Discard", (cx) => this.discard(cx), t)))
+      .child(this.renderPublish(drafts > 0 && !this.sessionBlocked(), drafts, Boolean(m.github_pr), t))
+      .when(Boolean(this.drift) && sameReview(this.drift?.target, this.current) && !this.sessionBlocked(), (e) => e
         .child(div().max_w(260).truncate().text_size(11).text_color(t.ansi1).child("PR changed on GitHub since it was imported"))
-        .child(button("review-reimport", "Re-import and publish",
-          (cx) => this.publish(cx, { ...this.drift, reimport: true }), t, true)));
+        .child(this.drift.event === "COMMENT"
+          ? button("review-reimport", "Re-import and publish", (cx) => this.publish(cx, { ...this.drift, reimport: true }), t, true)
+          : button("review-reimport", "Re-import to review", (cx) => this.reimportForVerdict(cx), t, true)));
     const summary = this.renderSummary(m, t);
     const content = view.diff_unavailable
       ? this.message("This review's commits are no longer in the repo, so there's no diff to show.", t)
@@ -1994,11 +2366,19 @@ export default class Bunkai extends View {
         this.showSummary = !this.showSummary;
         cx.notify();
       }, t));
+    const commit = (this.view.commits ?? []).find((c) => c.change_id === this.wantedCommit());
+    const text = commit ? commit.description.trim() : m.summary;
+    const body = text
+      ? TextView.markdown(commit ? `bunkai-commit-text-${commit.commit_id}` : "bunkai-summary-text", text)
+      : div().text_color(t.dim).child("No description");
     return v_flex().flex_none().border_b(1).border_color(t.border).bg(t.surface)
       .child(bar)
       .when(this.showSummary, (e) => e.child(div().max_h(200).flex_none().relative()
         .child(div().id("bunkai-summary").max_h(200).overflow_y_scroll().px(14).pb(10).text_size(13)
-          .child(m.summary ? TextView.markdown("bunkai-summary-text", m.summary) : div().text_color(t.dim).child("No description")))));
+          .when(Boolean(commit), (e) => e.child(h_flex().gap(6).pb(4).text_size(11).text_color(t.dim)
+            .child(div().flex_none().child("Commit"))
+            .child(div().flex_none().font_family(mono()).text_color(t.accent).child(commit.change_id.slice(0, 8)))))
+          .child(body))));
   }
 
   // ---- Sidebar width ---------------------------------------------------------
@@ -2058,14 +2438,95 @@ export default class Bunkai extends View {
           this.endSidebarDrag(cx);
           return;
         }
-        const zoom = Number(settings().zoom) || 1;
-        const width = this.clampSidebar(drag.from + (e.position.x - drag.x) / zoom);
+        const width = this.clampSidebar(drag.from + (e.position.x - drag.x) / zoom());
         if (width === drag.width) return;
         drag.width = width;
         cx.notify();
       })
       .on_window_mouse_up("left", (_e, cx) => this.endSidebarDrag(cx))
       .child(div().w(dragging ? 2 : 1).h_full().bg(dragging ? t.accent : t.border));
+  }
+
+  // ---- Sidebar sections ------------------------------------------------------
+
+  sections() {
+    const saved = shared(SECTIONS_SHARED);
+    return saved && typeof saved === "object" ? saved : {};
+  }
+
+  folded(key) {
+    return (this.sections().collapsed ?? []).includes(key);
+  }
+
+  toggleSection(key, cx) {
+    const saved = this.sections();
+    const collapsed = new Set(saved.collapsed ?? []);
+    if (collapsed.has(key)) collapsed.delete(key);
+    else collapsed.add(key);
+    setShared(SECTIONS_SHARED, { ...saved, collapsed: [...collapsed] });
+    cx.notify();
+  }
+
+  sectionHeight(key) {
+    if (this.sectionDrag?.key === key) return this.sectionDrag.height;
+    const saved = Number(this.sections().heights?.[key]);
+    return Math.max(SECTION_HEIGHTS[key], Number.isFinite(saved) ? saved : 0);
+  }
+
+  saveSectionHeight(key, height) {
+    const saved = this.sections();
+    setShared(SECTIONS_SHARED, { ...saved, heights: { ...saved.heights, [key]: height } });
+  }
+
+  // A section's title folds it; its header row and buttons stay.
+  sectionTitle(key, label, t) {
+    return div().id(`section-${key}`).flex_none().font_semibold().cursor_pointer().hover((s) => s.text_color(t.accent))
+      .on_click((_e, cx) => this.toggleSection(key, cx))
+      .child(`${this.folded(key) ? "▸" : "▾"} ${label}`);
+  }
+
+  // The line under a section: drag it down to give the section more room, double-click to put it back.
+  renderSectionHandle(key, t) {
+    const dragging = this.sectionDrag?.key === key;
+    return div().id(`section-handle-${key}`).h(5).flex_none().w_full().flex().flex_col().justify_center().cursor_row_resize()
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count >= 2) {
+          this.sectionDrag = null;
+          this.saveSectionHeight(key, null);
+          cx.notify();
+          return;
+        }
+        const height = this.sectionHeight(key);
+        // Files can give up what it has beyond its minimum.
+        this.sectionDrag = { key, y: e.position.y, from: height, height, most: height + Math.max(0, (this.filesHeight ?? 0) - FILES_MIN) };
+        cx.notify();
+      })
+      .on_window_mouse_move((e, cx) => {
+        const drag = this.sectionDrag;
+        if (!drag || drag.key !== key) return;
+        if (e.pressed_button !== "left") {
+          this.endSectionDrag(cx);
+          return;
+        }
+        const height = Math.round(Math.min(drag.most, Math.max(SECTION_HEIGHTS[key], drag.from + (e.position.y - drag.y) / zoom())));
+        if (height === drag.height) return;
+        drag.height = height;
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (this.sectionDrag?.key === key) this.endSectionDrag(cx);
+      })
+      .child(div().h(dragging ? 2 : 1).w_full().bg(dragging ? t.accent : t.border));
+  }
+
+  endSectionDrag(cx) {
+    const drag = this.sectionDrag;
+    if (!drag) return;
+    this.sectionDrag = null;
+    if (drag.height !== drag.from) this.saveSectionHeight(drag.key, drag.height);
+    cx.notify();
   }
 
   renderSidebar(t) {
@@ -2075,7 +2536,7 @@ export default class Bunkai extends View {
     const removed = files.reduce((n, f) => n + f.removed, 0);
     const counts = (path) => this.threads.byFile.get(path);
     const header = h_flex().h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border).text_size(12)
-      .child(div().font_semibold().child(`Files (${files.length})`))
+      .child(this.sectionTitle("files", `Files (${files.length})`, t))
       .child(div().flex_1())
       .child(button("file-prev", "‹", (cx) => this.stepFile(-1, cx), t))
       .child(div().text_size(11).text_color(t.dim).child(`${at + 1}/${files.length}`))
@@ -2113,9 +2574,13 @@ export default class Bunkai extends View {
       .child(this.renderGithub(t))
       .child(this.renderCommits(t))
       .child(header)
-      .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("bunkai-tree").absolute().inset_0().overflow_y_scroll().p(4).children(rows))
-        .child(Scrollbar.vertical("bunkai-tree").absolute().inset_0()));
+      .child(div().id("bunkai-files").flex_1().min_h(0).relative()
+        .on_size_change((size) => {
+          this.filesHeight = size.height / zoom();
+        })
+        .when(!this.folded("files"), (e) => e
+          .child(v_flex().id("bunkai-tree").absolute().inset_0().overflow_y_scroll().p(4).children(rows))
+          .child(Scrollbar.vertical("bunkai-tree").absolute().inset_0())));
   }
 
   renderAgents(t) {
@@ -2158,13 +2623,16 @@ export default class Bunkai extends View {
         ...(this.showOtherAgents ? elsewhere.map(([a, note]) => row(a, note, button(`move-${a.address}`, "Move here", (cx) => this.assign(a, mine, cx), t))) : []),
       ] : []),
     ];
-    return v_flex().flex_none().max_h(200).border_b(1).border_color(t.border)
+    const folded = this.folded("agents");
+    return v_flex().flex_none()
       .child(h_flex().h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child(`Agents (${here.length})`))
+        .child(this.sectionTitle("agents", `Agents (${here.length})`, t))
         .child(div().flex_1())
         .child(button("agent-new", "+ Agent", (cx) => this.newAgent(cx), t)))
-      .child(v_flex().id("bunkai-agents").max_h(166).overflow_y_scroll().py(2)
-        .children(rows.length ? rows : [div().px(10).py(6).text_size(11).text_color(t.dim).child("No agents in this space")]));
+      .when(!folded, (e) => e
+        .child(v_flex().id("bunkai-agents").max_h(this.sectionHeight("agents") - 34).overflow_y_scroll().py(2)
+          .children(rows.length ? rows : [div().px(10).py(6).text_size(11).text_color(t.dim).child("No agents in this space")]))
+        .child(this.renderSectionHandle("agents", t)));
   }
 
   renderGithub(t) {
@@ -2177,30 +2645,36 @@ export default class Bunkai extends View {
     if (g.error) rows.push(line(g.error, t.ansi1));
     else if (!g.prs) rows.push(line("Looking for pull requests…"));
     else if (!prs.length) rows.push(line("No pull request has this review's commits"));
-    if (sync) rows.push(line(sync, t.blocked));
+    if (sync) {
+      rows.push(h_flex().px(10).py(2).gap(6).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.blocked).child(sync.text))
+        .when(Boolean(sync.push?.length && g.repo?.remote), (e) => e.child(g.pushing
+          ? busy("Pushing…", t)
+          : button("gh-push", "Push", (cx) => this.pushBranches(sync.push, cx), t))));
+    }
     for (const pr of prs) rows.push(this.renderPr(pr, prs, sync, t));
     if (g.cleanup) rows.push(this.renderCleanup(g.cleanup, t));
     if (g.note) rows.push(line(g.note));
     return v_flex().flex_none().border_b(1).border_color(t.border)
-      .child(h_flex().h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_none().font_semibold().child(g.prs ? `GitHub (${prs.length})` : "GitHub"))
+      .child(h_flex().h(34).flex_none().px(10).gap(6).items_center().when(!this.folded("github"), (e) => e.border_b(1).border_color(t.border))
+        .child(this.sectionTitle("github", g.prs ? `GitHub (${prs.length})` : "GitHub", t))
         .when(Boolean(g.repo), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(g.repo.slug)))
         .child(div().flex_1())
         .child(g.loading ? busy("Refreshing…", t) : button("gh-refresh", "↻", (cx) => this.refreshGithub(cx), t)))
-      .child(v_flex().py(2).children(rows));
+      .when(!this.folded("github"), (e) => e.child(v_flex().py(2).children(rows)));
   }
 
   renderPr(pr, prs, sync, t) {
     const g = this.github;
     const open = pr.state === "OPEN";
-    const blocker = mergeBlocker(pr, prs, g.repo, sync);
+    const blocker = mergeBlocker(pr, prs, g.repo, sync) ?? this.mergeViewBlocked();
     const [checkText, checkColor] = {
       passing: ["checks ✓", t.ansi2], pending: ["checks …", t.blocked], failing: ["checks ✗", t.ansi1], none: ["no checks", null],
     }[checksState(pr)];
     const state = pr.state === "MERGED" ? chip("Merged", t.ansi5, t) : pr.state === "CLOSED" ? chip("Closed", t.ansi1, t)
       : pr.isDraft ? chip("Draft", null, t) : null;
     const merging = g.merging === pr.number;
-    const mergeLabel = g.confirm === pr.number ? `${g.repo.method} merge?` : "Merge";
+    const mergeLabel = confirming(g, pr) ? `${g.repo.method} merge into ${pr.baseRefName}?` : "Merge";
     return v_flex().id(`pr-${pr.number}`).flex_none().px(10).py(4).gap(3)
       .child(h_flex().gap(6).items_center()
         .child(div().flex_none().text_color(t.accent).child(`#${pr.number}`))
@@ -2215,23 +2689,22 @@ export default class Bunkai extends View {
         .when(open && !blocker, (e) => e.child(merging
           ? busy("Merging…", t)
           : button(`pr-merge-${pr.number}`, mergeLabel, (cx) => this.mergePr(pr, cx), t, true))))
-      .when(open && Boolean(blocker) && blocker !== sync, (e) => e.child(div().text_size(10).text_color(t.dim).child(blocker)));
+      .when(open && Boolean(blocker) && blocker !== sync?.text, (e) => e.child(div().text_size(10).text_color(t.dim).child(blocker)))
+      // gh can't hold a merge to a base, so say so before the click that merges.
+      .when(open && confirming(g, pr), (e) => e.child(div().text_size(10).text_color(t.dim)
+        .child(`If #${pr.number} is retargeted after this click, the merge follows it, and the local tidy-up won't run`)));
   }
 
   renderCleanup(c, t) {
     const text = {
       told: `Asked ${c.address} to tidy up the local repo`,
-      running: `Tidying up the local repo in the background (${c.address})…`,
-      done: `Tidied up: ${c.text}`,
-      blocked: `Tidy-up needs you: ${c.text}`,
-      failed: `Tidy-up failed: ${c.text}`,
       skipped: `Not tidied up: ${c.text}`,
+      failed: `Tidy-up failed: ${c.text}`,
     }[c.state];
-    const color = c.state === "blocked" || c.state === "failed" ? t.ansi1 : c.state === "done" ? t.ansi2 : t.dim;
     return h_flex().px(10).py(3).gap(6).items_center()
-      .child(div().flex_1().min_w(0).text_size(11).text_color(color).child(text))
-      .when(c.state === "running", (e) => e.child(button("cleanup-peek", "Peek", () => run("terminal.peek", { terminal: c.address }), t)));
+      .child(div().flex_1().min_w(0).text_size(11).text_color(c.state === "failed" ? t.ansi1 : t.dim).child(text));
   }
+
 
   renderCommits(t) {
     const commits = this.view.commits ?? [];
@@ -2241,7 +2714,7 @@ export default class Bunkai extends View {
     const selected = this.wantedCommit();
     const at = selected ? commits.findIndex((c) => c.change_id === selected) : -1;
     const header = h_flex().h(34).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(div().font_semibold().child(`Commits (${commits.length})`))
+      .child(this.sectionTitle("commits", `Commits (${commits.length})`, t))
       .child(div().flex_1())
       .child(button("commit-prev", "‹", (cx) => this.stepCommit(-1, cx), t))
       .child(div().text_size(11).text_color(t.dim).child(at < 0 ? "All" : `${at + 1}/${commits.length}`))
@@ -2263,10 +2736,11 @@ export default class Bunkai extends View {
           .child(div().min_w(0).truncate().child(c.author_email ?? ""))
           .child(div().flex_none().child(date(c.author_timestamp))));
     });
-    return v_flex().flex_none().max_h(220).border_b(1).border_color(t.border)
+    return v_flex().flex_none()
       .child(header)
-      .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("bunkai-commits").max_h(186).overflow_y_scroll().p(4).children(rows)));
+      .when(!this.folded("commits"), (e) => e
+        .child(v_flex().id("bunkai-commits").max_h(this.sectionHeight("commits") - 34).overflow_y_scroll().p(4).children(rows))
+        .child(this.renderSectionHandle("commits", t)));
   }
 
   toggleChip(id, label, on, color, onClick, t) {
@@ -2362,8 +2836,8 @@ export default class Bunkai extends View {
         // The press before a click carries modifiers; the list's click report doesn't.
         .on_mouse_down("left", (event) => {
           this.shiftPressed = Boolean(event.modifiers?.shift);
-          this.pressX = event.local_position?.x ?? 0;
-          this.pressY = event.local_position?.y ?? 0;
+          this.pressX = (event.local_position?.x ?? 0) / zoom();
+          this.pressY = (event.local_position?.y ?? 0) / zoom();
         })
         // Esc backs out one step: the composer, then a reply, then the selected thread.
         .on_key_down((event, cx) => {
@@ -2377,14 +2851,15 @@ export default class Bunkai extends View {
         // Rows of a virtual list don't ask for a redraw when hover changes; redraw when the pointer crosses into
         // another line's band, so the hover marker follows it. Only the visible rows rebuild.
         .on_mouse_move((event, cx) => {
-          const band = `${Math.floor((event.local_position?.y ?? 0) / LINE_HEIGHT)}:${(event.local_position?.x ?? 0) < this.diffWidth / 2}`;
+          const x = (event.local_position?.x ?? 0) / zoom();
+          const band = `${Math.floor((event.local_position?.y ?? 0) / zoom() / LINE_HEIGHT)}:${x < this.diffWidth / 2}`;
           if (band !== this.hoverBand) {
             this.hoverBand = band;
             cx.notify();
           }
         })
         .on_size_change((size) => {
-          this.diffWidth = size.width;
+          this.diffWidth = size.width / zoom();
         })
         // The list only scrolls vertically: sideways wheel movement (a trackpad swipe, or shift+scroll) moves every
         // line's code by one shared offset instead, leaving the line numbers in place.

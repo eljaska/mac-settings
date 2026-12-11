@@ -326,7 +326,7 @@ export function reviewRows(files, changes, threads, width, ui) {
       continue;
     }
     if (change.error) {
-      rows.push({ key: `error:${path}`, kind: "note", file: path, text: change.error, error: true, height: LINE_HEIGHT });
+      rows.push({ key: `error:${path}`, kind: "note", file: path, text: `${change.error} · click to retry`, error: true, height: LINE_HEIGHT });
       continue;
     }
     if (change.binary) {
@@ -369,8 +369,6 @@ export function reviewRows(files, changes, threads, width, ui) {
         }
         continue;
       }
-      const range = (r) => (r ? `${r.start},${Math.max(0, r.end - r.start)}` : "0,0");
-      rows.push({ key: `hunk:${at}`, kind: "hunk", file: path, text: `@@ -${range(hunk.base_range)} +${range(hunk.tip_range)} @@`, split, height: HUNK_HEIGHT });
       if (!split) {
         for (const [lineIndex, line] of hunk.lines.entries()) {
           const side = line.origin === "removed" ? "base" : "tip";
