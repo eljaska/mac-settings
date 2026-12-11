@@ -703,7 +703,7 @@ export default class Bunkai extends View {
         const { comment } = row.thread;
         if (comment.draft) return [["open", "Open"], ["edit", "Edit draft"], ["delete", "Delete draft"]];
         const open = resolution(row.thread) === "open";
-        return [["open", "Reply…"], ...(open ? [["resolve", "Resolve"], ["wontfix", "Won't fix"]] : [["reopen", "Reopen"]])];
+        return [["reply", "Reply…"], ...(open ? [["resolve", "Resolve"], ["wontfix", "Won't fix"]] : [["reopen", "Reopen"]])];
       }
       default:
         return [];
@@ -765,6 +765,9 @@ export default class Bunkai extends View {
       }
       case "open":
         this.openThread(thread, cx);
+        break;
+      case "reply":
+        this.startReply(thread.comment.comment_id, cx);
         break;
       case "edit":
         this.editDraft(thread.comment, cx);
