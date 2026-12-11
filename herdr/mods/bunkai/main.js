@@ -1939,6 +1939,7 @@ export default class Bunkai extends View {
       .when(view.is_stale, (e) => e.child(button("review-patchset", "New patchset", (cx) => this.newPatchset(cx), t)))
       .child(button("review-open", "Open review", (cx) => this.openPicker("other", cx), t))
       .child(button("review-close", "Close review", (cx) => this.closeReview(cx), t))
+      .child(button("review-settings-open", "Settings", () => openSettings(), t))
       .when(Boolean(this.told) && drafts === 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(this.told)))
       .when(drafts > 0, (e) => e
         .child(button("review-discard", this.confirmDiscard ? `Discard ${drafts}?` : "Discard", (cx) => this.discard(cx), t))
