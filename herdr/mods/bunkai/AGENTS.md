@@ -25,7 +25,8 @@ isn't on `PATH`.
   for you, such as comments the person published or a request to tidy
   up after a merge, and prints them as `messages`. Act on them, then
   start `bunkai wait` again. `bunkai` also prints any messages that
-  arrived while nothing was waiting.
+  arrived while nothing was waiting. A message can rarely arrive twice;
+  check the review's state before acting on it again.
 - Use only `<repo>/<number>` values that `list_reviews`, `create_review`
   or `bunkai` gave you. Never select tabs or focus panes yourself:
   what the person is looking at is theirs.

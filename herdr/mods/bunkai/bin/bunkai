@@ -2,7 +2,7 @@
 """What kata reviews the calling agent works on, inside Herdr.
 
   bunkai                      this agent's space, primary review, the reviews open in its space and any messages
-                              the review panes left for it (each is shown once)
+                              the review panes left for it (each at least once)
   bunkai open <repo>/<n>      open that review's tab in this space, without moving the person's view
   bunkai assign <repo>/<n>    make it this agent's primary review: an empty review pane in this agent's tab takes
                               it, else this agent moves into its tab (opened if needed); the person's view follows
@@ -61,24 +61,94 @@ def me():
     return terminal, space, labels.get("herdr.tab"), labels.get(LABEL)
 
 
-def read_state():
+# A missing file is an empty state. Readers treat an unreadable one as empty too; a writer (strict) stops instead,
+# so it never writes an empty map over records it couldn't read.
+def read_state(strict=False):
     try:
         with open(STATE) as f:
             state = json.load(f)
-        if isinstance(state.get("panes"), dict):
+        if isinstance(state, dict) and isinstance(state.get("panes"), dict):
             return state
-    except (OSError, ValueError):
+        if strict:
+            fail(f"{STATE} isn't a bunkai state file; left as it is")
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as e:
+        if strict:
+            fail(f"couldn't read {STATE} ({e}); left as it is")
     return {"version": 1, "panes": {}}
 
 
-def write_state(state):
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE), prefix=".state-")
-    with os.fdopen(fd, "w") as f:
-        json.dump(state, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, STATE)
+def read_text():
+    try:
+        with open(STATE) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+LOCK = os.path.join(os.path.dirname(STATE), ".state.lock")
+STALE_SECONDS = 10
+
+
+# The pane (state.js) and this helper both change state.json, each holding .state.lock, a folder, while it reads,
+# changes and writes: making a folder succeeds or fails at once in both languages. The holder puts the time it took
+# it inside. One older than STALE_SECONDS was left by a writer that died, and is broken only if it still holds that
+# time; a lock with no time yet is never broken, as its holder may be between its two steps.
+def lock_since():
+    try:
+        with open(os.path.join(LOCK, "since")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def acquire():
+    for _ in range(300):
+        try:
+            os.mkdir(LOCK)
+            with open(os.path.join(LOCK, "since"), "w") as f:
+                f.write(str(int(time.time() * 1000)))
+            return
+        except FileExistsError:
+            stamp = lock_since()
+            stale = stamp and stamp.isdigit() and time.time() - int(stamp) / 1000 > STALE_SECONDS
+            if stale and lock_since() == stamp:
+                release()
+            else:
+                time.sleep(0.05)
+    fail(f"state.json stayed locked; if no bunkai is running, remove {LOCK}")
+
+
+def release():
+    for remove in (lambda: os.remove(os.path.join(LOCK, "since")), lambda: os.rmdir(LOCK)):
+        try:
+            remove()
+        except OSError:
+            pass
+
+
+# Changes state.json under the lock, still replacing it only if it holds what was read.
+def update_state(change):
+    folder = os.path.dirname(STATE)
+    os.makedirs(folder, exist_ok=True)
+    acquire()
+    try:
+        for _ in range(5):
+            before = read_text()
+            state = read_state(strict=True)
+            change(state)
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".state-")
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f, indent=2)
+                f.write("\n")
+            if read_text() == before:
+                os.replace(tmp, STATE)
+                return
+            os.remove(tmp)
+        fail("state.json kept changing; try again")
+    finally:
+        release()
 
 
 def live_tabs(space):
@@ -106,18 +176,65 @@ def parse(review):
     return match.group(1), int(match.group(2))
 
 
-def open_review(space, review):
+# The form panes and labels use, so repo/007 finds the tab of repo/7.
+def canonical(review):
     repo, number = parse(review)
-    existing = open_reviews(space).get(review)
-    if existing:
-        return existing
+    return f"{repo}/{number}"
+
+
+# Claimed in state.json's "opening" first, so a second caller waits for this tab; a claim lapses only with its process.
+def open_review(space, review):
+    review = canonical(review)
+    repo, number = parse(review)
+    claim = f"{space} {review}"
+    token = secrets.token_hex(6)
     key = "k" + secrets.token_hex(6)
-    props = json.dumps({"key": key, "repo": repo, "review": number})
-    made = run_json("herdr-app", "do", "tab.new", "--space", space, "--mod", "bunkai", "--props", props, "--focus", "false")
-    state = read_state()
-    state["panes"][made["pane"]] = {"key": key, "space": space, "tab": made["tab"], "review": {"repo": repo, "review": number}}
-    write_state(state)
-    return made["tab"]
+    for _ in range(300):
+        existing = open_reviews(space).get(review)
+        if existing:
+            return existing
+        mine = {}
+        tabs = live_tabs(space)
+
+        # A pane that took the review under the lock (an empty pane given an assignment) counts as open.
+        def reserve(state):
+            mine.clear()
+            for record in state["panes"].values():
+                if record.get("space") == space and record.get("review") == {"repo": repo, "review": number} and record.get("tab") in tabs:
+                    mine["tab"] = record["tab"]
+                    return
+            opening = state.setdefault("opening", {})
+            held = opening.get(claim)
+            pid = (held or {}).get("pid")
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                return
+            opening[claim] = {"pid": os.getpid(), "token": token, "key": key}
+            mine["claimed"] = True
+
+        update_state(reserve)
+        if "tab" in mine:
+            return mine["tab"]
+        if mine:
+            break
+        time.sleep(0.1)
+    else:
+        fail(f"Another bunkai is still opening {review}; try again")
+    try:
+        existing = open_reviews(space).get(review)
+        if existing:
+            return existing
+        props = json.dumps({"key": key, "repo": repo, "review": number})
+        made = run_json("herdr-app", "do", "tab.new", "--space", space, "--mod", "bunkai", "--props", props, "--focus", "false")
+        record = {"key": key, "space": space, "tab": made["tab"], "review": {"repo": repo, "review": number}}
+        update_state(lambda state: state["panes"].__setitem__(made["pane"], record))
+        return made["tab"]
+    finally:
+        def drop(state):
+            opening = state.get("opening", {})
+            if opening.get(claim, {}).get("token") == token:
+                del opening[claim]
+
+        update_state(drop)
 
 
 # A review pane in this tab with no review open, as its pane id.
@@ -171,25 +288,76 @@ def move_into(terminal, space, tab):
     return True
 
 
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+# Each message is claimed by renaming its file, which only one reader can do, so a bunkai wait and a bunkai running
+# together never both deliver it. A claim is removed only once the message is printed (deliver); claims left by a
+# reader that's gone are given back first. One that can't be read now goes back for the next try; one that isn't
+# JSON never will be read, and goes. Delivery is at least once: a reader that dies after printing but before removing
+# its claims has them given back, so that message comes again.
 def take_messages(terminal):
     folder = os.path.join(INBOX, terminal)
     try:
-        names = sorted(name for name in os.listdir(folder) if name.endswith(".json"))
+        entries = os.listdir(folder)
     except FileNotFoundError:
-        return []
-    messages = []
-    for name in names:
+        return [], []
+    for name in entries:
+        match = re.fullmatch(r"(.+\.json)\.claimed-(\d+)", name)
+        if match and not pid_alive(int(match.group(2))):
+            try:
+                os.rename(os.path.join(folder, name), os.path.join(folder, match.group(1)))
+            except OSError:
+                pass
+    messages, claims = [], []
+    for name in sorted(name for name in os.listdir(folder) if name.endswith(".json")):
         path = os.path.join(folder, name)
+        claimed = f"{path}.claimed-{os.getpid()}"
         try:
-            with open(path) as f:
+            os.rename(path, claimed)
+        except OSError:
+            continue
+        try:
+            with open(claimed) as f:
                 messages.append(json.load(f))
-        except (OSError, ValueError):
-            pass
+            claims.append(claimed)
+        except ValueError:
+            try:
+                os.remove(claimed)
+            except OSError:
+                pass
+        except OSError:
+            try:
+                os.rename(claimed, path)
+            except OSError:
+                pass
+    return messages, claims
+
+
+# Prints the output, then removes the claims on the messages in it; if printing fails, they go back.
+def deliver(payload, claims):
+    try:
+        print(json.dumps(payload, indent=2))
+        sys.stdout.flush()
+    except Exception:
+        for claimed in claims:
+            try:
+                os.rename(claimed, claimed.rsplit(".claimed-", 1)[0])
+            except OSError:
+                pass
+        raise
+    for claimed in claims:
         try:
-            os.remove(path)
+            os.remove(claimed)
         except OSError:
             pass
-    return messages
 
 
 def wait(terminal, seconds):
@@ -203,9 +371,9 @@ def wait(terminal, seconds):
     try:
         deadline = time.time() + seconds if seconds else None
         while True:
-            messages = take_messages(terminal)
+            messages, claims = take_messages(terminal)
             if messages or (deadline and time.time() >= deadline):
-                return messages
+                return messages, claims
             time.sleep(1)
     finally:
         try:
@@ -225,16 +393,17 @@ def main(argv):
     terminal, space, _tab, primary = me()
     command = argv[0] if argv else None
     if command is None:
-        print(json.dumps({**summary(terminal, space, primary), "messages": take_messages(terminal)}, indent=2))
+        messages, claims = take_messages(terminal)
+        deliver({**summary(terminal, space, primary), "messages": messages}, claims)
     elif command == "wait" and len(argv) <= 2:
         seconds = int(argv[1]) if len(argv) == 2 and argv[1].isdigit() else None
-        print(json.dumps({"messages": wait(terminal, seconds)}, indent=2))
+        messages, claims = wait(terminal, seconds)
+        deliver({"messages": messages}, claims)
     elif command == "open" and len(argv) == 2:
         open_review(space, argv[1])
         print(json.dumps(summary(terminal, space, primary), indent=2))
     elif command == "assign" and len(argv) == 2:
-        review = argv[1]
-        parse(review)
+        review = canonical(argv[1])
         here = tab_of(terminal, space)
         pane = empty_pane(space, here) if here and review not in open_reviews(space) else None
         if pane:
@@ -243,7 +412,7 @@ def main(argv):
             tab = open_review(space, review)
             run("hc", "label", terminal, f"{LABEL}={review}")
             move_into(terminal, space, tab)
-        print(json.dumps(summary(terminal, space, argv[1]), indent=2))
+        print(json.dumps(summary(terminal, space, review), indent=2))
     elif command == "unassign" and len(argv) == 1:
         run("hc", "label", terminal, f"{LABEL}={UNASSIGNED}")
         print(json.dumps(summary(terminal, space, None), indent=2))

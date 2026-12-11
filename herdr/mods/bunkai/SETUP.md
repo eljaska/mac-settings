@@ -52,5 +52,3 @@ panes** and **bunkai settings**; auto review tabs need the bar.
 
 - `gh`, signed in: the review's GitHub PRs, merging, and importing a PR by
   link to review and publish it back to GitHub.
-- `claude`: tidies the local jj repo in the background after a merge when no
-  agent is on the review.

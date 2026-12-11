@@ -59,10 +59,14 @@ export async function queueMessage(address, message) {
   await writeTextFile(`${folder}/${name}.json`, `${JSON.stringify(message)}\n`, null);
 }
 
+export async function processRunning(pid) {
+  if (!/^\d+$/.test(String(pid)) || Number(pid) <= 0) return false;
+  const alive = await exec("kill", ["-0", String(pid)]).catch(() => null);
+  return alive?.code === 0;
+}
+
 // Whether a bunkai wait of this agent's is running, so a message reaches it now rather than on its next bunkai.
 export async function isListening(address) {
   const pid = (await fs.readFile(`${inbox(address)}/.listening`, "utf8").catch(() => "")).trim();
-  if (!/^\d+$/.test(pid)) return false;
-  const alive = await exec("kill", ["-0", pid]).catch(() => null);
-  return alive?.code === 0;
+  return processRunning(pid);
 }

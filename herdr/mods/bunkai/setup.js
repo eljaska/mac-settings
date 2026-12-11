@@ -18,10 +18,12 @@ const POLL_MS = 1000;
 // martint's kata, not another program called kata: its help starts "Code-review tool".
 const hasKata = () => hasCommand("kata", ["--help"], (result) => result.code === 0 && /Code-review tool/.test(result.stdout));
 
-// Only a server on this computer can be started from here; its host:port is what kata serve binds.
+// Only a plain-HTTP server on this computer, at an explicit port, can be started from here. kata serve's --bind takes a
+// numeric address, so localhost becomes 127.0.0.1.
 function localBind(url) {
-  const match = /^https?:\/\/((?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)(?:\/|$)/.exec(url);
-  return match ? match[1] : null;
+  const match = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d+)(?:\/|$)/.exec(url);
+  if (!match) return null;
+  return `${match[1] === "localhost" ? "127.0.0.1" : match[1]}:${match[2]}`;
 }
 
 async function output(command, args, cwd) {
@@ -92,7 +94,15 @@ export class Setup {
         cx.notify();
         return;
       }
+      // kata serve refuses to start without an author: jj's identity, or KATA_AUTHOR from the environment.
       const author = await jjAuthor(root);
+      const fromEnv = author ? null : await output("sh", ["-c", 'printf %s "$KATA_AUTHOR"'], root);
+      if (!author && !fromEnv) {
+        this.starting = false;
+        this.note = "kata serve needs an author: set jj's user.name and user.email (jj config set --user), or KATA_AUTHOR";
+        cx.notify();
+        return;
+      }
       const name = root.split("/").filter(Boolean).pop();
       const argv = ["kata", "serve", "--workspace", `${name}=${root}`, "--data", `${home()}/.local/share/kata`, "--bind", bind];
       if (author) argv.push("--author", author);
