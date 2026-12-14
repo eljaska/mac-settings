@@ -7,7 +7,7 @@ import {
   window, nextCommand,
 } from "herdr";
 import { kata, repoRoot, authorName, nextEvent } from "./api.js";
-import { MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
+import { HEADER_PRESS, MOD, RESTART, StatusBar, newKey, refreshPanes } from "./bar.js";
 import { Settings, openSettings } from "./settings.js";
 import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
@@ -40,6 +40,9 @@ const MENU_CLICK_GRACE_MS = 700;
 const SIDEBAR_WIDTH = 280;
 const SIDEBAR_MIN = 220;
 const SIDEBAR_SHARED = "bunkai.sidebar-width";
+// Where side by side splits, as the left half's share of the diff's width.
+const SPLIT_SHARED = "bunkai.split-ratio";
+const SPLIT_RANGE = [0.15, 0.85];
 // { collapsed: [section], heights: { section: px } } for the sidebar's sections, the same in every pane.
 const SECTIONS_SHARED = "bunkai.sidebar-sections";
 // The tallest Agents and Commits get without a drag, and the least a drag leaves for Files.
@@ -132,6 +135,7 @@ export default class Bunkai extends View {
     this.scroll = VirtualListScrollHandle.new();
     this.listening = 0;
     this.restartSeen = shared(RESTART) ?? null;
+    this.pressSeen = shared(HEADER_PRESS)?.at ?? null;
     this.resetPane();
     if (checking()) return;
     this.startTimers(cx);
@@ -354,9 +358,16 @@ export default class Bunkai extends View {
   load(cx) {
     this.loadGeneration = (this.loadGeneration ?? 0) + 1;
     const target = this.current;
+    // Another patchset of the same review keeps a comment being written, closed, for the next line clicked.
+    const kept = sameReview(this.loadedFor, target) && this.composer && !this.composer.editing ? this.composer : null;
+    this.loadedFor = target;
     this.mode = "review";
     this.error = null;
     this.resetReview();
+    if (kept && kept.input.value().trim()) {
+      this.composer = kept;
+      this.notice = "Your comment is kept: click a line to place it";
+    }
     if (!sameReview(this.github.for, target)) {
       this.github.gen += 1;
       this.github = githubState(target);
@@ -406,7 +417,7 @@ export default class Bunkai extends View {
 
   // Session actions and verdicts cover every draft and the PR's live head, so only the latest patchset offers them.
   sessionBlocked() {
-    if (this.awaitingView) return "the new patchset";
+    if (this.awaitingView) return this.awaitingView;
     return this.writable() ? null : "the latest patchset";
   }
 
@@ -694,6 +705,7 @@ export default class Bunkai extends View {
   listen(target, reviewId, cx) {
     const generation = ++this.listening;
     const live = () => generation === this.listening && sameReview(this.current, target);
+    this.listenRun = { generation, target };
     cx.spawn(async (cx) => {
       let failures = 0;
       // Stream errors back off on their own count: a review reload can succeed while the event stream keeps failing.
@@ -726,9 +738,10 @@ export default class Bunkai extends View {
         }
         if (!live() || !event || event.review_id !== reviewId) continue;
         if (event.kind === "review-deleted") {
-          this.notice = "This review was deleted";
+          this.closeReview(cx);
+          this.pickerNotice = `${reviewLabel(target.repo, target.review)} was deleted`;
           cx.notify();
-          continue;
+          return;
         }
         if (this.busy) continue;
         try {
@@ -762,7 +775,18 @@ export default class Bunkai extends View {
     this.rename();
     this.fetchDiffs(target, cx);
     if (this.githubOutdated()) this.refreshGithub(cx);
+    // A load whose answer this reload overtook never got to start the listener.
+    const run = this.listenRun;
+    if (!this.closed && (!run || run.generation !== this.listening || !sameReview(run.target, target))) this.listen(target, view.manifest.review_id, cx);
     cx.notify();
+  }
+
+  // The review moved on: reads started before now mustn't land, and the view is read-only until a new one does.
+  viewsOutdated(target, outcome) {
+    outcome.moved = true;
+    if (!sameReview(this.current, target)) return;
+    this.viewTicket = (this.viewTicket ?? 0) + 1;
+    this.awaitingView = "the new patchset";
   }
 
   // Reads the review again after its write went through but the read after it didn't.
@@ -780,28 +804,34 @@ export default class Bunkai extends View {
   }
 
   // Every write goes through here, one at a time; the view then reloads so drafts show as the server has them.
-  // moves: the write takes the review to a new patchset or head, so any view loaded before it ends is out of date.
+  // moves: the write takes the review to a new patchset or head, so any view read before it ends is out of date.
   mutate(cx, work, done, { moves = false } = {}) {
     if (this.busy || !this.current) return;
     const mine = (this.busy = {});
     this.notice = null;
     cx.notify();
     const target = this.current;
-    // What follows the write is for the load it started under: a review or patchset chosen meanwhile has its own load,
-    // which a reset or reload here would undo or leave without live updates.
+    // done is for the selection the write started under; the read after it is for whatever is shown now.
     const generation = this.loadGeneration;
+    // outcome.moved: part of the write (an import) moved the review, even if the rest then failed.
+    const outcome = { moved: false };
     cx.spawn(async (cx) => {
+      let failed = false;
       try {
-        await work(target, cx);
-        if (moves && sameReview(this.current, target)) this.awaitingView = true;
-        if (generation === this.loadGeneration && sameReview(this.current, target)) {
-          done?.();
-          await this.reloadView(cx);
-        } else if (moves && sameReview(this.current, target)) {
-          await this.reloadView(cx);
-        }
+        await work(target, cx, outcome);
+        if (moves) this.viewsOutdated(target, outcome);
       } catch (e) {
+        failed = true;
         this.notice = e.message;
+      }
+      if (sameReview(this.current, target) && (!failed || outcome.moved)) {
+        this.awaitingView ||= "the reloaded review";
+        if (!failed && generation === this.loadGeneration) done?.();
+        try {
+          await this.reloadView(cx);
+        } catch (e) {
+          this.notice ??= e.message;
+        }
       }
       if (this.busy === mine) this.busy = null;
       this.bump();
@@ -834,6 +864,7 @@ export default class Bunkai extends View {
       setShared(MENU_CLOSED, { pane: this.menu.pane, at: Date.now() });
       return;
     }
+    this.closed = true;
     this.listening += 1;
     this.github.gen += 1;
   }
@@ -873,7 +904,7 @@ export default class Bunkai extends View {
     const items = this.menuItems(row);
     if (!items.length) return;
     // Which half of a split row was pressed, for "Comment on this line".
-    const half = (event?.local_position?.x ?? 0) < (event?.bounds?.width ?? this.diffWidth * zoom()) / 2 ? "left" : "right";
+    const half = (event?.local_position?.x ?? 0) < (event?.bounds?.width ?? this.diffWidth * zoom()) * this.splitRatio() ? "left" : "right";
     openOverlay({ mod: MOD, kind: "popup", width: 220, height: items.length * 28 + 12, props: { menu: { pane: this.pane, key, half, items } } });
     this.menuOpen = true;
   }
@@ -1029,6 +1060,16 @@ export default class Bunkai extends View {
   }
 
   // Under the lock `bunkai open` uses: { taken: true } once recorded here, else { taken: false, tab } of the owner.
+  // An overtaken pick's record goes back to what this pane shows, if nothing has replaced it since.
+  async giveBack(repo, review) {
+    await updateState((state) => {
+      const record = state.panes[this.pane];
+      if (record && sameReview(record.review, { repo, review }) && !sameReview(this.current, { repo, review })) {
+        state.panes[this.pane] = { ...record, review: this.current };
+      }
+    });
+  }
+
   // still: checked inside the locked write, so a request overtaken meanwhile records nothing.
   async takeHere(repo, review, still = () => true) {
     const claimKey = `${this.space} ${repo}/${review}`;
@@ -1543,7 +1584,7 @@ export default class Bunkai extends View {
 
   // A split row is one item to the list; which half was pressed comes from where the press landed.
   clickSplit(row, cx) {
-    const leftHalf = this.pressX < this.diffWidth / 2;
+    const leftHalf = this.pressX < this.splitX();
     const half = (leftHalf ? row.left : row.right) ?? row.left ?? row.right;
     const side = half === row.left ? "base" : "tip";
     this.clickLine(row.file, side, half?.number, cx);
@@ -1744,9 +1785,12 @@ export default class Bunkai extends View {
     const tell = this.tellAgents && published ? this.agentsOnReview() : [];
     this.told = null;
     this.drift = null;
-    this.mutate(cx, async (target, cx) => {
+    this.mutate(cx, async (target, cx, outcome) => {
       if (toGithub) {
-        if (reimport) await kata.importGithubPr(pr.html_url);
+        if (reimport) {
+          await kata.importGithubPr(pr.html_url);
+          this.viewsOutdated(target, outcome);
+        }
         try {
           await kata.publishToGithub(target.repo, target.review, await this.sessionId(target, session), event, body);
         } catch (e) {
@@ -2063,7 +2107,10 @@ export default class Bunkai extends View {
         await new Promise((resolve) => cx.timer.after(200, () => resolve()));
         owner = await attempt();
       }
-      if (!still()) return;
+      if (!still()) {
+        if (owner.taken) await this.giveBack(repo, number).catch(() => {});
+        return;
+      }
       if (!owner.taken) {
         if (owner.error && !quiet) this.pickerNotice = `Couldn't open ${reviewLabel(repo, number)}: ${owner.error.message ?? owner.error}`;
         else if (owner.tab && !quiet) run("tab.select", { id: owner.tab });
@@ -2117,7 +2164,7 @@ export default class Bunkai extends View {
 
   currentRows() {
     const width = this.diffLayoutWidth();
-    const memo = `${this.uiVersion}|${Math.round(width / 40)}`;
+    const memo = `${this.uiVersion}|${Math.round(width / 40)}|${this.splitRatio()}`;
     if (this.rowsFor !== memo && this.view) {
       this.rowsFor = memo;
       const open = this.drawer === "compose" ? this.composer : null;
@@ -2126,7 +2173,7 @@ export default class Bunkai extends View {
       const composer = open ? { kind: open.kind, file: open.file, side: open.side, end: open.end, editing: open.editing } : null;
       this.rows = reviewRows(this.files, this.activeChanges(), this.threads, width, {
         selection, composer, replying, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
-        mode: this.viewMode, shows: (thread) => this.shows(thread),
+        mode: this.viewMode, shows: (thread) => this.shows(thread), split: this.splitRatio(),
       });
       this.rowIndex = new Map(this.rows.map((row, i) => [row.key, i]));
       // Each row's top within the list, for working out where in a row a press landed (composerHit).
@@ -2155,9 +2202,13 @@ export default class Bunkai extends View {
       return this.bar.render(cx);
     }
     const restart = shared(RESTART) ?? null;
+    const press = shared(HEADER_PRESS);
     if (!checking() && restart !== this.restartSeen) {
       this.restartSeen = restart;
       this.afterRender(cx, (cx) => this.restart(cx));
+    } else if (!checking() && this.pane && press?.mod === MOD && press.pane === this.pane && press.at !== this.pressSeen) {
+      this.pressSeen = press.at;
+      if (press.button === "refresh") this.afterRender(cx, (cx) => this.restart(cx));
     }
     this.takeMenuPick(cx);
     if (!checking() && !this.pane && !this.identifying && this.identifyAttempts < 5) this.identify(cx);
@@ -2852,7 +2903,7 @@ export default class Bunkai extends View {
         // another line's band, so the hover marker follows it. Only the visible rows rebuild.
         .on_mouse_move((event, cx) => {
           const x = (event.local_position?.x ?? 0) / zoom();
-          const band = `${Math.floor((event.local_position?.y ?? 0) / zoom() / LINE_HEIGHT)}:${x < this.diffWidth / 2}`;
+          const band = `${Math.floor((event.local_position?.y ?? 0) / zoom() / LINE_HEIGHT)}:${x < this.splitX()}`;
           if (band !== this.hoverBand) {
             this.hoverBand = band;
             cx.notify();
@@ -2869,7 +2920,7 @@ export default class Bunkai extends View {
           const by = Math.abs(dx) > Math.abs(dy) ? dx : event.modifiers?.shift ? dy : 0;
           if (!by) return;
           const split = this.rows.some((row) => row.kind === "split");
-          const visible = (split ? this.diffWidth / 2 : this.diffWidth) - 120;
+          const visible = (split ? Math.max(this.splitX(), this.diffWidth - this.splitX()) : this.diffWidth) - 120;
           const most = Math.max(0, (this.widestLine ?? 0) * CHAR_WIDTH - visible + 24);
           const current = this.scrollX ?? 0;
           const next = Math.min(most, Math.max(0, current - by));
@@ -2879,7 +2930,8 @@ export default class Bunkai extends View {
           }
         })
         .child(list)
-        .child(Scrollbar.vertical("bunkai-diff").viewport_from_layout().absolute().inset_0()));
+        .child(Scrollbar.vertical("bunkai-diff").viewport_from_layout().absolute().inset_0())
+        .when(this.diffWidth > 0 && (this.rows ?? []).some((row) => row.kind === "split"), (e) => e.child(this.renderSplitHandle(t))));
   }
 
   // An error thrown inside a virtual list's render blanks the whole list without a word; show it on the row instead.
@@ -2964,17 +3016,17 @@ export default class Bunkai extends View {
   underlay(row, t) {
     const under = row.under;
     if (!under) return null;
-    const tint = (origin, empty, half = true) => {
-      const box = half ? div().w_1_2().flex_none().h_full() : div().size_full();
+    const tint = (origin, empty, side = null) => {
+      const box = side ? this.half(div().h_full(), side) : div().size_full();
       if (empty) return box.bg(t.raised);
       return this.lineTint(box, origin, false, t);
     };
     if (under.split) {
       return h_flex().absolute().inset_0()
-        .child(tint(under.left, under.left == null))
-        .child(tint(under.right, under.right == null));
+        .child(tint(under.left, under.left == null, "left"))
+        .child(tint(under.right, under.right == null, "right"));
     }
-    return h_flex().absolute().inset_0().child(tint(under.origin, false, false));
+    return h_flex().absolute().inset_0().child(tint(under.origin, false));
   }
 
   // An overlay over the whole row whose hover style shows a "+" in the left gutter and tints the row, as the
@@ -3006,8 +3058,8 @@ export default class Bunkai extends View {
   }
 
   splitHalf(half, t, divider, match) {
-    // Every side-by-side row splits at exactly half, the divider being the right half's left edge, so it lines up.
-    const box = h_flex().relative().w_1_2().flex_none().min_w(0).h_full().gap(6).pl(14).overflow_hidden()
+    // Every side-by-side row splits at the same place, the divider being the right half's left edge, so it lines up.
+    const box = this.half(h_flex().relative().min_w(0).h_full().gap(6).pl(14).overflow_hidden(), divider ? "right" : "left")
       .when(divider, (e) => e.border_l(1).border_color(t.border));
     if (!half) return box.bg(`${t.raised}`);
     const marker = half.origin === "added" ? "+" : half.origin === "removed" ? "−" : " ";
@@ -3019,12 +3071,76 @@ export default class Bunkai extends View {
       .when(Boolean(mark), (e) => e.child(mark));
   }
 
+  // The left half's share of the diff's width side by side; while the divider is dragged, rows keep the old split.
+  splitRatio() {
+    if (this.splitDrag) return this.splitDrag.from;
+    const saved = Number(shared(SPLIT_SHARED));
+    return Number.isFinite(saved) && saved > 0 ? Math.min(SPLIT_RANGE[1], Math.max(SPLIT_RANGE[0], saved)) : 0.5;
+  }
+
+  // Where the divider is, in layout px from the diff's left edge.
+  splitX() {
+    return Math.round((this.diffWidth || 0) * this.splitRatio());
+  }
+
+  // One half of a side-by-side row: the left at the split, the right taking the rest, so the divider (the right half's
+  // left border) lines up in every row whatever padding a half has.
+  half(box, side) {
+    if (!this.diffWidth) return box.w_1_2().flex_none();
+    return side === "left" ? box.w(this.splitX()).flex_none() : box.flex_1().min_w(0);
+  }
+
+  // Drag the divider; double-click to put it back in the middle. Saved on release: a shared write redraws every mod.
+  renderSplitHandle(t) {
+    const drag = this.splitDrag;
+    const x = Math.round((this.diffWidth || 0) * (drag ? drag.ratio : this.splitRatio()));
+    return div().id("bunkai-split-handle").absolute().top(0).bottom(0).left(x - 3).w(7).flex().justify_center().cursor_col_resize()
+      .hover((st) => st.bg(`${t.accent}22`))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count >= 2) {
+          this.splitDrag = null;
+          setShared(SPLIT_SHARED, null);
+          cx.notify();
+          return;
+        }
+        const ratio = this.splitRatio();
+        this.splitDrag = { x: e.position.x, from: ratio, ratio };
+        cx.notify();
+      })
+      .on_window_mouse_move((e, cx) => {
+        const d = this.splitDrag;
+        if (!d) return;
+        if (e.pressed_button !== "left") {
+          this.endSplitDrag(cx);
+          return;
+        }
+        const moved = (e.position.x - d.x) / zoom() / Math.max(1, this.diffWidth);
+        const ratio = Math.min(SPLIT_RANGE[1], Math.max(SPLIT_RANGE[0], d.from + moved));
+        if (Math.abs(ratio - d.ratio) < 0.002) return;
+        d.ratio = ratio;
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => this.endSplitDrag(cx))
+      .child(div().w(drag ? 2 : 0).h_full().bg(t.accent));
+  }
+
+  endSplitDrag(cx) {
+    const d = this.splitDrag;
+    if (!d) return;
+    this.splitDrag = null;
+    if (d.ratio !== d.from) setShared(SPLIT_SHARED, Math.round(d.ratio * 1000) / 1000);
+    this.rowsFor = null;
+    cx.notify();
+  }
+
   // Where a card's content is across the diff (a thread's or the composer's): the half its line is on, else past the
   // line numbers.
   cardBox(row) {
     const width = this.diffWidth || 0;
-    const left = row.half === "right" ? width / 2 : 0;
-    const right = row.half === "left" ? width / 2 : width;
+    const split = this.diffWidth ? this.splitX() : width / 2;
+    const left = row.half === "right" ? split : 0;
+    const right = row.half === "left" ? split : width;
     return { left: left + (row.half ? SPLIT_CARD_INDENT : CARD_INDENT) + 1 + COMPOSER.inset, right: right - 12 - 1 - COMPOSER.inset };
   }
 
@@ -3151,7 +3267,7 @@ export default class Bunkai extends View {
         .child(pill("Cancel", false))
         .child(pill(open.editing ? "Save" : "Add draft", true)));
     if (row.half) {
-      const slot = (mine, divider) => div().relative().w_1_2().flex_none().min_w(0).h_full()
+      const slot = (mine, divider) => this.half(div().relative().min_w(0).h_full(), divider ? "right" : "left")
         .when(divider, (e) => e.border_l(1).border_color(t.border))
         .when(mine, (e) => e.pl(SPLIT_CARD_INDENT).pr(12).py(COMPOSER.pad).child(card));
       return h_flex().relative().w_full().h(row.height).flex_none()
@@ -3164,8 +3280,8 @@ export default class Bunkai extends View {
   // The line between the halves, for a row that spans both so the divider runs unbroken down a side-by-side diff.
   splitDivider(t) {
     return h_flex().absolute().inset_0()
-      .child(div().w_1_2().flex_none().h_full())
-      .child(div().w_1_2().flex_none().h_full().border_l(1).border_color(t.border));
+      .child(this.half(div().h_full(), "left"))
+      .child(this.half(div().h_full(), "right").border_l(1).border_color(t.border));
   }
 
   splitRow(row, t) {
@@ -3207,8 +3323,8 @@ export default class Bunkai extends View {
         .child(Textarea.new(this.replyInput).size_full())))
       .child(h_flex().h(CARD_ACTIONS.height).flex_none().gap(CARD_ACTIONS.gap).items_center().children(actions.map(pill)));
     if (row.half) {
-      // Exactly half each: with flex_1, the card's padding would widen its half and move the divider.
-      const slot = (mine, divider) => div().relative().w_1_2().flex_none().min_w(0).h_full()
+      // The left half has a fixed width: with flex_1 on both, the card's padding would widen its half and move the divider.
+      const slot = (mine, divider) => this.half(div().relative().min_w(0).h_full(), divider ? "right" : "left")
         .when(divider, (e) => e.border_l(1).border_color(t.border))
         .when(mine, (e) => e.pl(SPLIT_CARD_INDENT).pr(12).py(3).child(card));
       return h_flex().relative().w_full().h(row.height).flex_none()

@@ -12,6 +12,8 @@ import { spaces, panes, focused, theme, run, checking, setShared } from "herdr";
 export const MOD = "bunkai";
 // Read by every review pane; a new value makes each one restart.
 export const RESTART = "bunkai.restart";
+// { pane, mod, button, at }: a press of a button bunkai lists in mod.json, on the pane-plus pane header.
+export const HEADER_PRESS = "pane-plus.press";
 const AUTO_KEY = "auto";
 // How long a just-made tab may take to show its pane before it's left alone.
 const SETTLE_MS = 5000;

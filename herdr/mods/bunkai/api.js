@@ -78,8 +78,17 @@ export const kata = {
   startSession: (repo, number) => request("POST", `${reviewBase(repo, number)}/sessions`),
   publishSession: (repo, number, session) => request("POST", `${sessionBase(repo, number, session)}/publish`),
   // event is COMMENT, APPROVE or REQUEST_CHANGES; kata publishes the session and posts it to the PR together.
-  publishToGithub: (repo, number, session, event, body) =>
-    request("POST", `${sessionBase(repo, number, session)}/publish-github`, { event, body: body || undefined }),
+  publishToGithub: async (repo, number, session, event, body) => {
+    const send = (name) => request("POST", `${sessionBase(repo, number, session)}/publish-github`, { event: name, body: body || undefined });
+    if (event !== "REQUEST_CHANGES") return send(event);
+    // Kata's parser wants REQUESTCHANGES (serde UPPERCASE); a build that fixes it may want GitHub's spelling instead.
+    try {
+      return await send("REQUESTCHANGES");
+    } catch (e) {
+      if (e.status !== 422) throw e;
+      return send("REQUEST_CHANGES");
+    }
+  },
 
   // { connected, github_login, error }: whether gh is installed and signed in.
   githubStatus: () => request("GET", "/api/github/status"),
@@ -98,15 +107,16 @@ export const kata = {
 
 // The next event from the server's stream (SSE "data:" line), or null when none came within the window.
 // curl is killed as soon as one arrives, so nothing lingers between calls. With no event, curl's own status says
-// why: 28 is the window running out, anything else (7: can't connect, 22: an HTTP error) throws, so the caller backs
-// off and reloads once kata answers again.
+// why: 28 is the window running out, which is idle only if kata's 15s keepalives came; a silent window or any other
+// status (7: can't connect, 22: an HTTP error) throws, so the caller backs off and reloads once kata answers again.
 const WAIT_SECONDS = 280;
 export async function nextEvent(exec) {
   const url = await base();
   // The address is an argument ($1), never part of the script: Bash would parse a quote in it as code.
   const script = `exec 3< <(exec curl -sN --fail --max-time ${WAIT_SECONDS} "$1/api/events"); pid=$!
-while IFS= read -r line <&3; do case "$line" in data:*) echo "\${line#data: }"; kill $pid 2>/dev/null; exit 0;; esac; done
-wait $pid; status=$?; [ $status -eq 28 ] && exit 0; exit $status`;
+got=0
+while IFS= read -r line <&3; do got=1; case "$line" in data:*) echo "\${line#data: }"; kill $pid 2>/dev/null; exit 0;; esac; done
+wait $pid; status=$?; [ $status -eq 28 ] && [ $got -eq 1 ] && exit 0; [ $status -eq 0 ] && exit 99; exit $status`;
   const result = await exec("bash", ["-c", script, "bash", url], { timeout: (WAIT_SECONDS + 10) * 1000 });
   const line = result.stdout.trim();
   if (!line) {
