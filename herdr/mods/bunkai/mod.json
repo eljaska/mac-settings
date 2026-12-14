@@ -1,5 +1,8 @@
 {
   "place": "none",
+  "headerButtons": [
+    { "id": "refresh", "label": "↻", "title": "Restart this review pane with the mod's current code" }
+  ],
   "palette": [
     { "title": "New review tab", "command": "tab.new", "args": { "mod": "bunkai", "props": { "terminal": true }, "focus": true }, "words": "bunkai kata review" },
     { "title": "Refresh bunkai panes", "command": "bunkai.refresh", "words": "bunkai kata reload restart review" },
