@@ -1614,17 +1614,33 @@ export default class Bunkai extends View {
     cx.notify();
   }
 
+  // Where a new comment's unsaved text belongs: its file, and for a line comment the side and the line first clicked.
+  composerPlace(target) {
+    return target.kind === "line" ? `${target.file}|${target.side}|${target.from ?? target.start}` : `${target.file}|file`;
+  }
+
   openComposer(target, cx, draft = null) {
-    const keep = this.composer && !this.composer.editing && !draft;
-    const input = keep ? this.composer.input : TextareaState.new({ placeholder: "Leave a comment", value: draft?.body ?? "" });
+    const open = this.composer && !this.composer.editing ? this.composer : null;
+    const place = draft ? null : this.composerPlace(target);
+    // Text typed on one line waits there for a return; another line starts with its own, or blank.
+    this.unsent ??= new Map();
+    if (open && this.composerPlace(open) !== place) {
+      const text = open.input.value();
+      if (text.trim()) this.unsent.set(this.composerPlace(open), { text, flag: open.flag });
+      else this.unsent.delete(this.composerPlace(open));
+    }
+    const keep = open && this.composerPlace(open) === place;
+    const waiting = keep || !place ? null : this.unsent.get(place);
+    const input = keep ? open.input : TextareaState.new({ placeholder: "Leave a comment", value: draft?.body ?? waiting?.text ?? "" });
     if (!keep) onCommandEnter(input, (cx) => this.saveComposer(cx));
+    if (waiting) this.unsent.delete(place);
     this.composer = {
       ...target,
       // The endpoint the lines are numbered against, fixed now: the commit shown can change before the draft is saved.
       anchor: draft ? null : this.anchor(target.kind === "line" ? target.side : "tip"),
       editing: draft?.comment_id ?? null,
       original: draft,
-      flag: draft?.flag ?? this.composer?.flag ?? "must-do",
+      flag: draft?.flag ?? (keep ? open.flag : waiting?.flag) ?? "must-do",
       input,
       error: null,
     };
@@ -1680,6 +1696,7 @@ export default class Bunkai extends View {
   }
 
   cancelComposer(cx) {
+    if (this.composer && !this.composer.editing) this.unsent?.delete(this.composerPlace(this.composer));
     this.composer = null;
     this.closeDrawer(cx);
   }
@@ -1746,6 +1763,9 @@ export default class Bunkai extends View {
         this.composer = null;
         if (this.drawer === "compose") this.drawer = null;
       }
+      // Moved to another line while saving: what was put aside for this one is saved now, unless more was typed.
+      const place = open.editing ? null : this.composerPlace(open);
+      if (place && this.unsent?.get(place)?.text === sent) this.unsent.delete(place);
     });
   }
 
@@ -1969,6 +1989,7 @@ export default class Bunkai extends View {
   // Close review: the pane stays, empty, and the review leaves this space's open reviews.
   closeReview(cx) {
     this.clearVerdict();
+    this.unsent = new Map();
     this.current = null;
     this.listening += 1;
     this.resetReview();
@@ -2123,6 +2144,7 @@ export default class Bunkai extends View {
       this.compare = null;
       this.choosingPatchset = false;
       this.clearVerdict();
+    this.unsent = new Map();
       this.current = { repo, review: number };
       this.load(cx);
       await this.persist().catch(() => {});
