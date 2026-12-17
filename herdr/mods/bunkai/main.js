@@ -2920,7 +2920,7 @@ export default class Bunkai extends View {
           const by = Math.abs(dx) > Math.abs(dy) ? dx : event.modifiers?.shift ? dy : 0;
           if (!by) return;
           const split = this.rows.some((row) => row.kind === "split");
-          const visible = (split ? Math.max(this.splitX(), this.diffWidth - this.splitX()) : this.diffWidth) - 120;
+          const visible = (split ? Math.min(this.splitX(), this.diffWidth - this.splitX()) : this.diffWidth) - 120;
           const most = Math.max(0, (this.widestLine ?? 0) * CHAR_WIDTH - visible + 24);
           const current = this.scrollX ?? 0;
           const next = Math.min(most, Math.max(0, current - by));

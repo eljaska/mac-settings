@@ -256,7 +256,7 @@ export function threadsByFile(view, endpoints) {
 // ui: { selection: {file, side, start, end} | null, thread: comment id | null, collapsed: Set of paths, unified: boolean,
 //       openTops: Set of paths, shows(thread): boolean (the filters), mode: "both" | "diff" | "comments" }
 export function reviewRows(files, changes, threads, width, ui) {
-  const split = ui.split ?? 0.5;
+  const splitRatio = ui.split ?? 0.5;
   const rows = [];
   for (const file of files) {
     const path = file.path;
@@ -292,7 +292,7 @@ export function reviewRows(files, changes, threads, width, ui) {
         // Side by side, a card sits in the half its comment was written on, as in kata's web view.
         const half = t.comment.side === "base" ? "left" : "right";
         rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, half, replying,
-          height: cardHeight(t, width * (half === "left" ? split : 1 - split), SPLIT_CARD_INDENT, replying) });
+          height: cardHeight(t, width * (half === "left" ? splitRatio : 1 - splitRatio), SPLIT_CARD_INDENT, replying) });
       } else {
         rows.push({ key: `thread:${id}`, kind: "thread", file: path, thread: t, note, resolved, under, replying,
           height: cardHeight(t, width, CARD_INDENT, replying) });
