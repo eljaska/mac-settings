@@ -2187,33 +2187,54 @@ export default class Bunkai extends View {
   currentRows() {
     const width = this.diffLayoutWidth();
     const memo = `${this.uiVersion}|${Math.round(width / 40)}|${this.splitRatio()}`;
-    if (this.rowsFor !== memo && this.view) {
-      this.rowsFor = memo;
-      const open = this.drawer === "compose" ? this.composer : null;
-      const replying = this.replying;
-      const selection = open?.kind === "line" ? open : null;
-      const composer = open ? { kind: open.kind, file: open.file, side: open.side, end: open.end, editing: open.editing } : null;
-      this.rows = reviewRows(this.files, this.activeChanges(), this.threads, width, {
-        selection, composer, replying, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
-        mode: this.viewMode, shows: (thread) => this.shows(thread), split: this.splitRatio(),
-      });
-      this.rowIndex = new Map(this.rows.map((row, i) => [row.key, i]));
-      // Each row's top within the list, for working out where in a row a press landed (composerHit).
-      let top = 0;
-      this.rowTops = this.rows.map((row) => {
-        const at = top;
-        top += row.height;
-        return at;
-      });
-      this.widestLine = this.rows.reduce((most, row) => Math.max(most, piecesText(row.pieces).length,
-        piecesText(row.left?.pieces).length, piecesText(row.right?.pieces).length), 0);
-      const current = this.matches[this.matchAt]?.key;
-      const matched = new Set(this.matches.map((m) => m.key));
-      for (const row of this.rows) {
-        if (matched.has(row.key)) row.match = row.key === current ? "current" : "other";
+    // Rows built for other files (an older commit's) are never drawn under these: rebuild them.
+    if (this.rowsFor === memo && this.view && this.rows?.length) {
+      const shown = new Set(this.files.map((f) => f.path));
+      if (this.rows.some((row) => row.file && !shown.has(row.file))) {
+        this.rowsFor = null;
+        this.notice = "The diff was out of date and has been redrawn";
       }
     }
+    if (this.rowsFor !== memo && this.view) {
+      try {
+        this.buildRows(width);
+        this.rowsError = null;
+      } catch (e) {
+        // Never the old rows: they may be another commit's.
+        this.rows = [];
+        this.rowIndex = new Map();
+        this.rowTops = [];
+        this.rowsError = e.message ?? String(e);
+      }
+      this.rowsFor = memo;
+    }
     return this.rows;
+  }
+
+  buildRows(width) {
+    const open = this.drawer === "compose" ? this.composer : null;
+    const replying = this.replying;
+    const selection = open?.kind === "line" ? open : null;
+    const composer = open ? { kind: open.kind, file: open.file, side: open.side, end: open.end, editing: open.editing } : null;
+    this.rows = reviewRows(this.files, this.activeChanges(), this.threads, width, {
+      selection, composer, replying, thread: this.thread, collapsed: this.collapsed, unified: this.unified, openTops: this.openTops,
+      mode: this.viewMode, shows: (thread) => this.shows(thread), split: this.splitRatio(),
+    });
+    this.rowIndex = new Map(this.rows.map((row, i) => [row.key, i]));
+    // Each row's top within the list, for working out where in a row a press landed (composerHit).
+    let top = 0;
+    this.rowTops = this.rows.map((row) => {
+      const at = top;
+      top += row.height;
+      return at;
+    });
+    this.widestLine = this.rows.reduce((most, row) => Math.max(most, piecesText(row.pieces).length,
+      piecesText(row.left?.pieces).length, piecesText(row.right?.pieces).length), 0);
+    const current = this.matches[this.matchAt]?.key;
+    const matched = new Set(this.matches.map((m) => m.key));
+    for (const row of this.rows) {
+      if (matched.has(row.key)) row.match = row.key === current ? "current" : "other";
+    }
   }
 
   render(cx) {
@@ -2894,6 +2915,7 @@ export default class Bunkai extends View {
     if (this.scopeLoading) return this.message("Loading commit…", t);
     if (!this.files.length) return this.message("No files changed", t);
     const rows = this.currentRows();
+    if (this.rowsError) return this.message(`Couldn't draw this diff: ${this.rowsError}`, t);
     const list = v_virtual_list("bunkai-diff", rows.length, rows.map((r) => r.height), (i) => rows[i].key, (range) => {
       this.visibleStart = range.start;
       return rows.slice(range.start, range.end).map((row) => this.safeRow(row, t));
