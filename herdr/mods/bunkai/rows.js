@@ -58,6 +58,36 @@ function pieces(text, tokens, changed) {
   return out;
 }
 
+// A change block's side-by-side pairing, worked out once per hunk lines and block: rows are rebuilt on every click.
+const pairings = new WeakMap();
+function blockRows(lines, start, removes, adds) {
+  let blocks = pairings.get(lines);
+  if (!blocks) pairings.set(lines, (blocks = new Map()));
+  if (!blocks.has(start)) blocks.set(start, alignedRows(alignBlock(removes.map((l) => l.text), adds.map((l) => l.text))));
+  return blocks.get(start);
+}
+
+// A file's slow work (highlighting, word diffs, side-by-side pairing) done ahead of the rows that will need it.
+export function warmRows(change) {
+  for (const hunk of prepare(change)) {
+    if (hunk.kind !== "regular") continue;
+    const lines = hunk.lines;
+    let index = 0;
+    while (index < lines.length) {
+      if (lines[index].origin === "context") {
+        index++;
+        continue;
+      }
+      const blockStart = index;
+      const removes = [];
+      while (index < lines.length && lines[index].origin === "removed") removes.push(lines[index++]);
+      const adds = [];
+      while (index < lines.length && lines[index].origin === "added") adds.push(lines[index++]);
+      blockRows(lines, blockStart, removes, adds);
+    }
+  }
+}
+
 // Per hunk, each line's pieces: syntax per side (base: removed and context lines, tip: added and context),
 // word-diff ranges for paired changes. Computed once per fetched file diff.
 const prepared = new WeakMap();
@@ -407,11 +437,12 @@ export function reviewRows(files, changes, threads, width, ui) {
           index++;
           continue;
         }
+        const blockStart = index;
         const removes = [];
         while (index < lines.length && lines[index].origin === "removed") removes.push(lines[index++]);
         const adds = [];
         while (index < lines.length && lines[index].origin === "added") adds.push(lines[index++]);
-        for (const pair of alignedRows(alignBlock(removes.map((l) => l.text), adds.map((l) => l.text)))) {
+        for (const pair of blockRows(lines, blockStart, removes, adds)) {
           pushSplit(pair.removeIndex == null ? null : removes[pair.removeIndex], pair.addIndex == null ? null : adds[pair.addIndex]);
         }
       }

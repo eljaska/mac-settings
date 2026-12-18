@@ -36,14 +36,15 @@ function lcsLength(a, b) {
 }
 
 // LCS over the longer token sequence, so a short new line can't outscore a heavily edited continuation.
-function lineSimilarity(left, right) {
+function lineSimilarity(left, right, a, b) {
   if (left === right) return 1;
-  if (!left.length || !right.length) return 0;
-  const a = tokenize(left);
-  const b = tokenize(right);
   if (!a.length || !b.length) return 0;
   return lcsLength(a, b) / Math.max(a.length, b.length);
 }
+
+// The most token comparisons one block may cost before its lines pair in order instead: Herdr interrupts a render
+// that runs too long and keeps showing the previous one.
+const ALIGN_BUDGET = 1_000_000;
 
 // Needleman–Wunsch over (remove, add) similarity; sub-threshold cells can't pair.
 export function alignBlock(removes, adds) {
@@ -51,10 +52,21 @@ export function alignBlock(removes, adds) {
   const n = adds.length;
   if (m === 0) return { pairs: [], unpairedRemoves: [], unpairedAdds: adds.map((_, i) => i) };
   if (n === 0) return { pairs: [], unpairedRemoves: removes.map((_, i) => i), unpairedAdds: [] };
+  const removeTokens = removes.map(tokenize);
+  const addTokens = adds.map(tokenize);
+  const cost = removeTokens.reduce((sum, t) => sum + t.length, 0) * addTokens.reduce((sum, t) => sum + t.length, 0);
+  if (cost > ALIGN_BUDGET) {
+    const k = Math.min(m, n);
+    return {
+      pairs: Array.from({ length: k }, (_, i) => ({ removeIndex: i, addIndex: i })),
+      unpairedRemoves: Array.from({ length: m - k }, (_, i) => k + i),
+      unpairedAdds: Array.from({ length: n - k }, (_, i) => k + i),
+    };
+  }
   const sim = new Float64Array(m * n);
   for (let i = 0; i < m; i++) {
     for (let j = 0; j < n; j++) {
-      const s = lineSimilarity(removes[i], adds[j]);
+      const s = lineSimilarity(removes[i], adds[j], removeTokens[i], addTokens[j]);
       sim[i * n + j] = s >= SIMILARITY_THRESHOLD ? s : -Infinity;
     }
   }

@@ -12,7 +12,7 @@ import { Settings, openSettings } from "./settings.js";
 import { Setup } from "./setup.js";
 import { readState, updateState } from "./state.js";
 import {
-  reviewRows, threadsByFile, resolution, expandChange, revealGaps, CARD_ACTIONS, CARD_INDENT, COMPOSER, COMPOSER_TOP, LINE_HEIGHT,
+  reviewRows, threadsByFile, resolution, expandChange, revealGaps, warmRows, CARD_ACTIONS, CARD_INDENT, COMPOSER, COMPOSER_TOP, LINE_HEIGHT,
   REVEAL_STEP, SPLIT_CARD_INDENT,
 } from "./rows.js";
 import { buildTree, orderedFiles, treeRows } from "./tree.js";
@@ -502,6 +502,21 @@ export default class Bunkai extends View {
 
   // Fetched hunks for what's shown, with files expanded to their full contents swapped in, and the lines around
   // hunks that the expanders revealed. Each result is kept per change, so a file's highlighting isn't redone.
+  // A fetched file's slow row work, done between renders on the object activeChanges hands the rows (not inside one).
+  warmChange(change, status) {
+    let shown = change;
+    if (change?.hunks && status !== "added" && status !== "deleted") {
+      this.revealed ??= new WeakMap();
+      let cached = this.revealed.get(change);
+      if (!cached) {
+        cached = { key: "", result: revealGaps(change, null, null) };
+        this.revealed.set(change, cached);
+      }
+      shown = cached.result;
+    }
+    if (shown?.hunks) warmRows(shown);
+  }
+
   activeChanges() {
     const base = this.scope ? this.scope.changes : this.changes;
     const scope = this.scope?.commit.change_id ?? null;
@@ -652,6 +667,12 @@ export default class Bunkai extends View {
     cx.spawn(async (cx) => {
       try {
         const diff = await kata.commitDiff(target.repo, commit.commit_id);
+        // One file per step, so no single step runs long; "Loading commit…" shows meanwhile.
+        for (const file of diff.files) {
+          if (!live()) break;
+          this.warmChange(file, file.status);
+          await new Promise((resolve) => cx.timer.after(1, () => resolve()));
+        }
         diffs.set(commit.commit_id, diff);
         if (live()) show(diff);
       } catch (e) {
@@ -692,6 +713,7 @@ export default class Bunkai extends View {
           change = { path, error: e.message };
         }
         if (!live()) return;
+        this.warmChange(change, this.view?.diff.files.find((f) => f.path === path)?.status);
         changes.set(path, change);
         this.bump();
         cx.notify();
